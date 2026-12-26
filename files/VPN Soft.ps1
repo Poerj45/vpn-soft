@@ -15,7 +15,7 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
 }
 
 $Root      = $PSScriptRoot
-# sg-client\local.json - то, что есть только у этого владельца: exitIp и exitName (свой сервер выхода), oldName (прежнее имя программы,
+# sg-client\local.json - то, что есть только у этого владельца: exitIp и exitName (сервер выхода, пишет первая установка), oldName (прежнее имя программы,
 # если она стояла раньше), directMask. Файл не публикуется, обновление его не трогает.
 $LocalFile = Join-Path $Root 'sg-client\local.json'
 $Here      = $null
@@ -26,7 +26,7 @@ $Port      = 10818
 $SgcProg   = 'C:\Program Files\SG-Client'
 $SgcData   = 'C:\ProgramData\SG-Client'
 $SgcTask   = 'SG-Client ChatGPT'
-$Num       = 9
+$Num       = 10
 $Build     = "сборка $Num"
 $PfSvc     = 'ProxiFyreService'
 $GuardDir  = 'C:\ProgramData\ChatGPT-Guard'
@@ -40,7 +40,7 @@ $BeforeFile = Join-Path $GuardDir 'before.txt'       # что стояло до 
 $BackMark   = Join-Path $GuardDir 'rollback.txt'     # откат начат и не закончен, внутри номер сборки
 $BackDir    = Join-Path $GuardDir 'rollback-build'   # распакованный установщик на время отката, только для администраторов
 $OffFile    = Join-Path $GuardDir 'off.txt'          # выключено в меню: Страж не даёт разрешения, клиент остановлен
-# Обновление: выпуски на GitHub. Пустой адрес или ключ - проверки новой версии нет.
+# Обновление: страница на GitHub, ветка main. Пустой адрес или ключ - проверки новой версии нет.
 $Repo       = 'Poerj45/vpn-soft'      # владелец/репозиторий
 $UpdateKey  = '<RSAKeyValue><Modulus>rXkXGAGy9pGeEM6HhF+iYzbKiFz5VoRicbW/n9CbS81gur3X1axtg8aVIOKfk5G9R1tMS+idICgu4poW8SgGI4HUYdjpNoP5itZNKSI44X9tooENI0qpQG7CzpdSnoinsWy50fdkQjv/y4ZEkpfrbF1Whm6a9kJUL5J/97Rkguc0/mmUmz/B7387quRCp8KolIGrvC7FdZE7iM1M2Wxxx60Dv08V1uKNtkzlL+89Tn83l/QfzvydOveGfBDjcBfZtGfICdhE2cH/Yz+dfliiMIzolaZTpQx/w/73TQ5T8o3cQLaAKcWSvVXB2gKCIucfVgSTLtV3CShhtr93i9j9hAZ8O1Wxi5+xYZ+3fQmTHkBIXm9uV/C+jf72gMv/8YC0bYjKuF2WPTlor6GHpbiEZ1mh9JCWTJBcuSogxpxIv2VAImFetHfPcEzjZKfg2327l6V5tJe1rWPOxdK4VdFCNzBWMFG8BCRX5UN3zaVYRij6civ7WZZsaeUoScjFKbTx</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'      # открытый ключ подписи, <RSAKeyValue>...
 $TrayDir   = Join-Path $env:LOCALAPPDATA 'VPN-Soft'
@@ -821,11 +821,6 @@ function Install-SgClient {
     Start-ScheduledTask -TaskName $SgcTask
     $ready = Wait-ClientReady
     if ($ready.State -ne 'OK') { Bad $ready.Detail; return $false }
-    if (!$ExitIp) {      # первая установка без local.json: адрес выхода подтверждает человек, дальше его сторожит Страж
-        if (-not (Ask-Yes "  Сайты увидят адрес $($ready.IP). Это ваш сервер выхода?")) { Stop-SgClient; return $false }
-        $script:StdIp = $script:ExitIp = $ready.IP
-        [IO.File]::WriteAllText($LocalFile, (@{ exitIp = $ready.IP; exitName = $StdName } | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
-    }
     Ok "Клиент готов. $($ready.Detail)"
     return $true
 }
@@ -941,6 +936,109 @@ function Install-ProxiFyre {
     Start-Sleep -Seconds 2
     if (Get-Service $PfSvc -ErrorAction SilentlyContinue) { Ok 'ProxiFyre установлен'; return $true }
     Bad 'служба ProxiFyre не появилась'; return $false
+}
+
+# ---------------------------------------------------------------- всё нужное для установки: программы Xray и ProxiFyre, ссылка доступа
+# Чужие программы мы не раздаём: они скачиваются с официальных страниц, ровно этих версий, и сверяются по контрольной сумме.
+$XrayUrl = 'https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip'
+$XrayZip = '1262522266337B824F07BEB8E1375786B437683B3890105469088F8E17E0A69D'
+$XrayExe = '1CA7A2CF61BA2C5D20B21A80D405B57933939751081CB289F07BD8DDF7CC3185'
+$PfUrl   = 'https://github.com/wiresock/proxifyre/releases/download/v2.11.0/ProxiFyre-2.11.0-win-x64-setup.exe'
+$PfSha   = '4FFA415134D8FF3983B2CFA594BF7C2460751A97F19CDF7B7D4B7D7F401E5D7E'
+function Save-Bytes([string]$path, [byte[]]$bytes) {      # сначала рядом, потом замена: обрыв не оставит половину файла
+    New-Item -ItemType Directory -Force -Path (Split-Path $path -Parent) | Out-Null
+    [IO.File]::WriteAllBytes("$path.new", $bytes)
+    Move-Item -LiteralPath "$path.new" $path -Force -ErrorAction Stop
+}
+function Get-Parts {
+    $exe = Join-Path $Root 'sg-client\sg-client.exe'
+    if ((Get-Sha $exe) -ne $XrayExe) {
+        Info 'скачиваю клиент Xray с его страницы на GitHub (17 МБ)...'
+        $zip = Receive-File $XrayUrl 60MB 300 $Port
+        if (!$zip) { throw 'клиент Xray не скачался, проверьте интернет' }
+        if ((Get-BytesSha $zip) -ne $XrayZip) { throw 'скачанный клиент Xray не тот: не совпала контрольная сумма' }
+        Add-Type -AssemblyName System.IO.Compression
+        $z = New-Object IO.Compression.ZipArchive (New-Object IO.MemoryStream (,$zip)), ([IO.Compression.ZipArchiveMode]::Read)
+        try {
+            foreach ($p in @('LICENSE', 'LICENSE'), @('xray.exe', 'sg-client.exe')) {      # имя xray.exe другие VPN-программы принимают за петлю
+                $m = New-Object IO.MemoryStream; $st = $z.GetEntry($p[0]).Open()
+                try { $st.CopyTo($m) } finally { $st.Dispose() }
+                if ($p[0] -eq 'xray.exe' -and (Get-BytesSha $m.ToArray()) -ne $XrayExe) { throw 'клиент Xray в архиве не тот' }
+                Save-Bytes (Join-Path $Root "sg-client\$($p[1])") $m.ToArray()
+            }
+        } finally { $z.Dispose() }
+    }
+    $setup = Join-Path $Root ($PfUrl.Split('/')[-1])
+    if (!(Get-Service $PfSvc -ErrorAction SilentlyContinue) -and (Get-Sha $setup) -ne $PfSha) {
+        Info 'скачиваю ProxiFyre с его страницы на GitHub (3 МБ)...'
+        $b = Receive-File $PfUrl 60MB 180 $Port
+        if (!$b) { throw 'ProxiFyre не скачался, проверьте интернет' }
+        if ((Get-BytesSha $b) -ne $PfSha) { throw 'скачанный ProxiFyre не тот: не совпала контрольная сумма' }
+        Save-Bytes $setup $b
+    }
+}
+function Read-Hidden([string]$q) {      # ссылка доступа - это ключ: на экране вместо неё звёздочки
+    $p = [Runtime.InteropServices.Marshal]::SecureStringToBSTR((Read-Host $q -AsSecureString))
+    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($p).Trim() } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p) }
+}
+function Read-AccessLink {
+    Write-Host ''
+    Write-Host '  Нужна ваша личная ссылка доступа, она начинается с vless://'
+    Write-Host '  Скопируйте её и нажмите здесь Enter.'
+    $s = Read-Hidden '  Ссылка'
+    if (!$s) { $s = "$(Get-Clipboard -Raw -ErrorAction SilentlyContinue)".Trim() }
+    if (!$s) { throw 'ссылка не скопирована' }
+    return $s
+}
+function Measure-Config([string]$json) {      # адрес выхода через эти настройки: отдельный клиент на свободном порту, установленное не задето
+    $exe = Join-Path $Root 'sg-client\sg-client.exe'
+    $tmp = Join-Path $Root "sg-client\check-$PID.json"
+    $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0; $l.Start(); $free = $l.LocalEndpoint.Port; $l.Stop()
+    $c = $json | ConvertFrom-Json; $c.inbounds[0].port = $free
+    $run = $null
+    try {
+        [IO.File]::WriteAllText($tmp, ($c | ConvertTo-Json -Depth 30))
+        if ((Invoke-Exe $exe "run -test -c `"$tmp`"").Code -ne 0) { throw 'клиент не принял эту ссылку' }
+        $run = Start-Process $exe -ArgumentList "run -c `"$tmp`"" -WindowStyle Hidden -PassThru
+        $u = (Get-Date).AddSeconds(15)
+        while (!(Test-Port $free) -and !$run.HasExited -and (Get-Date) -lt $u) { Start-Sleep -Milliseconds 200 }
+        foreach ($url in 'https://api.ipify.org', 'https://checkip.amazonaws.com/', 'https://api.ipify.org') {
+            $r = Convert-IpResult (Invoke-Exe "$env:SystemRoot\System32\curl.exe" "-q -4 -fsS --max-time 15 --max-filesize 128 --noproxy localhost --socks5-hostname 127.0.0.1:$free $url") ''
+            if ($r.State -eq 'OK') { return $r.IP }
+        }
+        throw 'сервер по этой ссылке не отвечает'
+    } finally {
+        if ($run) { try { if (!$run.HasExited) { $run.Kill(); [void]$run.WaitForExit(5000) } } catch {}; $run.Dispose() }
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+function Initialize-Install {      # до любых изменений на компьютере: файлы на месте, ссылка рабочая, адрес выхода известен
+    try {
+        if (![Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { throw 'нужна 64-разрядная Windows на обычном процессоре, не ARM' }
+        Get-Parts
+        $file = Join-Path $Root 'sg-client\config.json'
+        $json = ''; $name = $StdName
+        if (!(Test-Path -LiteralPath $file)) {
+            if ($ExitIp -and (Test-Path -LiteralPath "$SgcData\config.json")) {      # папка новая, а программа уже стоит: ссылка у неё есть
+                Save-Bytes $file ([IO.File]::ReadAllBytes("$SgcData\config.json"))
+                return $true
+            }
+            $cfg = ConvertTo-ClientConfig (Read-AccessLink)
+            $json = $cfg.Json
+            $label = ($cfg.Label -replace '[^\p{L}\p{N} ._()-]', '').Trim()
+            if ($label) { $name = $label.Substring(0, [Math]::Min(24, $label.Length)).Trim() }
+        } elseif ($ExitIp) { return $true }
+        Info 'проверяю связь с сервером...'
+        $utf = New-Object Text.UTF8Encoding $false
+        $ip = Measure-Config $(if ($json) { $json } else { [IO.File]::ReadAllText($file) })
+        $keep = [ordered]@{ exitIp = $ip; exitName = $name }
+        foreach ($k in 'oldName', 'directMask') { if ($Here.$k) { $keep[$k] = $Here.$k } }
+        Save-Bytes $LocalFile $utf.GetBytes(($keep | ConvertTo-Json))
+        if ($json) { Save-Bytes $file $utf.GetBytes($json) }
+        $script:StdIp = $script:ExitIp = $ip; $script:StdName = $script:ExitName = $name
+        Ok "Сервер отвечает, сайты увидят адрес $ip"
+        return $true
+    } catch { Bad "Не установлено: $(Get-ErrText $_). На компьютере ничего не изменилось."; return $false }
 }
 
 # ---------------------------------------------------------------- общий код меню и Стража: какие процессы под правилом и как их закрыть
@@ -2495,11 +2593,9 @@ function Invoke-InstallAll([bool]$ask = $true) {
     Title "Установка, $Build"
     $extra = Get-InstallApps
     $names = @(Get-UpdateNames $extra)
-    if ($ask) {
-        Info "Закроются: $(Get-AppText $extra). Сохраните в них работу. Займёт 2-4 минуты."
-        Info 'Сайты этих сервисов в Chrome и Edge тоже пойдут через VPN Soft.'
-        if (-not (Ask-Yes '  Закрыть программы и начать?')) { return }
-    }
+    Info "Закроются: $(Get-AppText $extra). $(if ($ask) { 'Сохраните в них работу. ' })Займёт 2-4 минуты."
+    if ($ask -and -not (Ask-Yes '  Закрыть программы и начать?')) { return }
+    if (!(Initialize-Install)) { return }
     $hadGuard = [bool](Get-ScheduledTask -TaskName $GuardTask -ErrorAction SilentlyContinue)
     if (-not (Enter-Update $names)) { return }
     $guarded = $false; $safe = $false
@@ -2543,8 +2639,8 @@ function Invoke-InstallAll([bool]$ask = $true) {
     Install-Tray
     Invoke-Check
     Write-Host ''
-    if ($safe) { Ok 'Обновление закончено. Можно открывать программы.' }
-    else { Bad 'Установлено, но проверка не пройдена. Программы пока не открывайте: подождите минуту и нажмите 3. Когда наверху меню будет «РАБОТАЕТ», можно открывать.' }
+    if ($safe) { Ok 'Готово. Можно открывать программы.' }
+    else { Bad 'Установлено, но проверка не пройдена. Программы пока не открывайте: подождите минуту. Когда в меню будет «Работает», можно открывать.' }
 }
 function Invoke-UninstallAll {
     Title 'Удалить всё'
@@ -3146,7 +3242,18 @@ while ($true) { Start-Sleep -Seconds 1 }
 
 # ---------------------------------------------------------------- сервер выхода: свой по ссылке vless:// или стандартный
 # Ссылка как в Happ: vless://ID@адрес:порт?type=..&security=reality|tls&pbk=..&sid=..&sni=..&fp=..&flow=..&path=..#имя
-# Из неё собираются настройки клиента на основе sg-client\config.json (порт, правила, блокировки остаются те же).
+# Из неё собираются настройки клиента на основе sg-client\config.json, а если его нет - New-BaseConfig (порт, правила, блокировки остаются те же).
+function New-BaseConfig {      # один вход, один выход, остальное закрыто: домашняя сеть, IPv6, торренты, UDP 443 (сайты уходят на TCP)
+    return '{"log":{"loglevel":"warning","access":"none","dnsLog":false},
+        "inbounds":[{"tag":"apps-in","listen":"127.0.0.1","port":10818,"protocol":"socks","settings":{"auth":"noauth","udp":true},
+            "sniffing":{"enabled":true,"destOverride":["http","tls"],"routeOnly":true}}],
+        "outbounds":[{"tag":"exit","protocol":"vless"},{"tag":"block","protocol":"blackhole","settings":{}}],
+        "routing":{"domainStrategy":"AsIs","rules":[
+            {"type":"field","ip":["0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16","172.16.0.0/12","192.168.0.0/16","224.0.0.0/4","255.255.255.255/32","::/0"],"outboundTag":"block"},
+            {"type":"field","protocol":["bittorrent"],"outboundTag":"block"},
+            {"type":"field","network":"udp","port":"443","outboundTag":"block"},
+            {"type":"field","inboundTag":["apps-in"],"outboundTag":"exit"}]}}' | ConvertFrom-Json
+}
 function ConvertTo-ClientConfig([string]$url) {
     if ($url -notmatch '^vless://([^@]+)@(\[[^\]]+\]|[^:/?#\[\]]+):(\d+)/?(?:\?([^#]*))?(?:#(.*))?$') { throw 'это не ссылка вида vless://ID@адрес:порт?...' }
     $id = [Uri]::UnescapeDataString($Matches[1]); $addr = $Matches[2].Trim('[', ']'); $port = [int]$Matches[3]
@@ -3181,7 +3288,8 @@ function ConvertTo-ClientConfig([string]$url) {
     }
     if ($net -eq 'ws') { $x = [ordered]@{ path = $(if ($q['path']) { $q['path'] } else { '/' }) }; if ($q['host']) { $x.host = $q['host'] }; $ss.wsSettings = $x }
     if ($net -eq 'grpc') { $ss.grpcSettings = [ordered]@{ serviceName = "$($q['serviceName'])" } }
-    $base = Get-Content (Join-Path $Root 'sg-client\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $file = Join-Path $Root 'sg-client\config.json'
+    $base = if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json } else { New-BaseConfig }
     $out = [pscustomobject][ordered]@{ tag = [string]@($base.outbounds | Where-Object { $_.protocol -eq 'vless' })[0].tag; protocol = 'vless'
         settings = [ordered]@{ vnext = @([ordered]@{ address = $addr; port = $port; users = @($user) }) }; streamSettings = $ss }
     $base.outbounds = @($out) + @($base.outbounds | Where-Object { $_.protocol -ne 'vless' })
@@ -3214,7 +3322,7 @@ function Invoke-SetExit {
     Write-Host '  Вставьте ссылку vless://... (в этом окне вставка - правой кнопкой мыши) и нажмите Enter.'
     if ($custom) { Write-Host '  с - вернуть стандартный выход.' }
     Write-Host '  Просто Enter - отмена.'
-    $s = (Read-Host '  Ссылка').Trim()
+    $s = Read-Hidden '  Ссылка'
     if (!$s) { return }
     $old = Get-Content "$SgcData\config.json" -Raw -ErrorAction SilentlyContinue
     if ($custom -and $s.ToLower() -in 'с', 'c') {
@@ -3232,12 +3340,12 @@ function Invoke-SetExit {
     [IO.File]::WriteAllText($tmp, $cfg.Json)
     $t = Invoke-Exe "$SgcProg\sg-client.exe" "run -test -c `"$tmp`""
     Remove-Item $tmp -Force -ErrorAction SilentlyContinue
-    if ($t.Code -ne 0) { Bad "клиент не принял настройки: $($t.Out) $($t.Err)"; return }
+    if ($t.Code -ne 0) { Bad 'клиент не принял эту ссылку'; return }
     Info 'на время смены у программ из списка не будет связи (они не закрываются, мимо выхода не уйдут)'
     Stop-ScheduledTask -TaskName $GuardTask -ErrorAction SilentlyContinue   # иначе Страж выключит клиент: IP выхода сменится
     $ip = Switch-ClientConfig $cfg.Json
     $keep = $false
-    if (-not $ip) { Bad "через новый сервер ($($cfg.Address)) нет связи - возвращаю прежний выход" }
+    if (-not $ip) { Bad "через новый сервер нет связи - возвращаю прежний выход" }
     else {
         $cc = (Invoke-Exe "$env:SystemRoot\System32\curl.exe" "-s --max-time 10 --socks5-hostname 127.0.0.1:$Port https://ipinfo.io/country").Out
         $def = if ($cfg.Label) { $cfg.Label } elseif ($cc) { $cc } else { $ip }
@@ -3329,9 +3437,10 @@ function Set-Power([bool]$on) {      # $true - получилось; без во
 }
 
 # ---------------------------------------------------------------- обновление с GitHub
-# version.json (номер, SHA-256 и состав архива) подписан ключом автора, version.sig - подпись (RSA, SHA-256, Base64).
+# version.json на странице: info - описание (номер, имя, SHA-256 и состав архива) и sig - его подпись ключом автора (RSA, SHA-256), всё в Base64.
+# Они в одном файле, а в имени архива есть номер: страница отдаёт файлы с задержкой, и разные версии не должны смешаться.
 # Имена файлов и адрес архива из интернета не берутся, пока подпись не сошлась. Любое несовпадение - ничего не меняется.
-$UpdateNames = '^(Запустить VPN Soft\.cmd|files/(?!\.)[^/\\:*?"<>|]{1,80}\.(ps1|cmd|txt|exe))$'
+$UpdateNames = '^(Запустить VPN Soft\.cmd|files/(?!\.)[^/\\:*?"<>|]{1,80}\.(ps1|cmd|txt))$'
 function Receive-File([string]$url, [int]$max, [int]$sec, [int]$port) {      # байты или $null: сначала обычным путём, потом через клиент
     $tmp = [IO.Path]::GetTempFileName()
     try {
@@ -3355,19 +3464,28 @@ function Read-UpdateInfo([byte[]]$json, [byte[]]$sig, [string]$key, [string]$all
     $files = @($j.files | ForEach-Object { [string]$_ })
     if ("$($j.build)" -notmatch '^\d{1,6}$' -or "$($j.sha256)" -notmatch '^[0-9A-Fa-f]{64}$' -or !$files.Count -or 'files/VPN Soft.ps1' -notin $files) { throw 'описание выпуска неполное' }
     if (@($files | Where-Object { $_ -notmatch $allowed }).Count -or @($files | Sort-Object -Unique).Count -ne $files.Count) { throw 'в выпуске лишние файлы' }
-    return [pscustomobject]@{ Build = [int]$j.build; Sha = ([string]$j.sha256).ToUpper(); Files = $files }
+    if ("$($j.file)" -cne "VPN-Soft-$($j.build).zip") { throw 'имя архива не то' }
+    return [pscustomobject]@{ Build = [int]$j.build; File = [string]$j.file; Sha = ([string]$j.sha256).ToUpper(); Files = $files }
 }
-function Get-Release([string]$repo, [string]$key, [int]$port, [string]$allowed) {
-    $at = "https://github.com/$repo/releases/latest/download"
-    $json = Receive-File "$at/version.json" 16384 5 $port
-    if (!$json) { return $null }
-    $sig = Receive-File "$at/version.sig" 4096 5 $port
-    if (!$sig) { return $null }
-    return (Read-UpdateInfo $json $sig $key $allowed)
+function Test-Online([string]$url, [int]$port) {
+    foreach ($way in @('--noproxy', '*'), @('--socks5-hostname', "127.0.0.1:$port")) {
+        & "$env:SystemRoot\System32\curl.exe" -q -fsLI --proto '=https' --proto-redir '=https' --max-time 5 @way -o NUL $url
+        if ($LASTEXITCODE -eq 0) { return $true }
+    }
+    return $false
+}
+function Get-Release([string]$repo, [string]$key, [int]$port, [string]$allowed) {      # $null - нет связи; иначе проверенное описание
+    $at = "https://raw.githubusercontent.com/$repo/main"
+    $raw = Receive-File "$at/version.json" 32768 5 $port
+    if (!$raw) { return $null }
+    try { $j = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json; $json = [Convert]::FromBase64String([string]$j.info) } catch { throw 'описание выпуска не читается' }
+    $info = Read-UpdateInfo $json ([Text.Encoding]::ASCII.GetBytes([string]$j.sig)) $key $allowed
+    if (!(Test-Online "$at/download/$($info.File)" $port)) { throw 'новая версия ещё выкладывается' }
+    return $info
 }
 function Start-ReleaseCheck {      # в фоне: меню не ждёт
     if (!$Repo -or !$UpdateKey) { return $null }
-    $code = (@('Receive-File', 'Read-UpdateInfo', 'Get-Release') | ForEach-Object { "function $_ {" + (Get-Item "function:$_").Definition + '}' }) -join "`n"
+    $code = (@('Receive-File', 'Test-Online', 'Read-UpdateInfo', 'Get-Release') | ForEach-Object { "function $_ {" + (Get-Item "function:$_").Definition + '}' }) -join "`n"
     $ps = [powershell]::Create()
     [void]$ps.AddScript('param($repo, $key, $port, $allowed)' + "`n$code`nGet-Release `$repo `$key `$port `$allowed").AddArgument($Repo).AddArgument($UpdateKey).AddArgument($Port).AddArgument($UpdateNames)
     return @{ Ps = $ps; Ar = $ps.BeginInvoke() }
@@ -3434,7 +3552,7 @@ function Invoke-Update {      # $true - файлы заменены, устан�
         $info = Get-Release $Repo $UpdateKey $Port $UpdateNames
         if (!$info) { throw 'нет связи с GitHub' }
         if ($info.Build -le $Num -or $info.Build -le (Get-InstalledBuild)) { throw 'версия в интернете не новее этой' }
-        $zip = Receive-File "https://github.com/$Repo/releases/download/v$($info.Build)/VPN-Soft.zip" 60MB 180 $Port
+        $zip = Receive-File "https://raw.githubusercontent.com/$Repo/main/download/$($info.File)" 60MB 180 $Port
         if (!$zip) { throw 'архив не скачался' }
         $files = Read-UpdateZip $zip $info
         Save-CurrentFiles $info.Files
@@ -3471,7 +3589,7 @@ function Get-MenuLines($s, [int]$installed, [int]$remote) {
     if ($new) { ,@('Yellow', "  Вышла новая версия: сборка $new") }
     elseif ($color -eq 'Red') { ,@('Gray', '  Исправить: 4, затем 2') }
     ,@('Gray', '')
-    if (!$installed) { ,@('White', '  1  Установить') } elseif ($new) { ,@('White', '  1  Обновить (программы из списка закроются)') }
+    if (!$installed) { ,@('White', '  1  Установить (программы из списка закроются)') } elseif ($new) { ,@('White', '  1  Обновить (программы из списка закроются)') }
     if ($installed) {
         ,@('White', "  2  $(if ($s.Off -or $s.ClientTask -eq 'Disabled') { 'Включить' } else { 'Выключить' })")
         ,@('White', '  3  Программы')
@@ -3563,8 +3681,7 @@ while ($true) {
         '1' {
             $new = Get-NewBuild $installed $remote
             if ($new -gt $Num) { if (Invoke-Update) { Start-Sleep -Seconds 3; exit }; Wait-Menu }
-            elseif ($new) { Invoke-InstallAll $false; Wait-Menu }      # новая версия уже в папке
-            elseif (!$installed) { Invoke-InstallAll; Wait-Menu }
+            elseif ($new -or !$installed) { Invoke-InstallAll $false; Wait-Menu }      # новая версия уже в папке или первая установка
         }
         '2' { if ($installed) { if (@(Set-Power ($s.Off -or $s.ClientTask -eq 'Disabled'))[-1] -ne $true) { Wait-Menu } } }      # получилось - видно в строке состояния
         '3' { if ($installed) { Invoke-AppsMenu } }

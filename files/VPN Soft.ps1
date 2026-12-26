@@ -8,6 +8,10 @@
 
 param([switch]$Rollback, [switch]$Install)      # -Rollback: «Вернуть прежнюю версию.cmd»; -Install: установка сразу после скачанного обновления
 
+if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+    Write-Host 'Windows на этом компьютере не даёт запускать такие программы (ограничен PowerShell). VPN Soft здесь не поставить. Ничего не изменено.'
+    [void](Read-Host 'Enter - закрыть'); exit
+}
 $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"$(if ($Rollback) { ' -Rollback' } elseif ($Install) { ' -Install' })"
@@ -26,7 +30,7 @@ $Port      = 10818
 $SgcProg   = 'C:\Program Files\SG-Client'
 $SgcData   = 'C:\ProgramData\SG-Client'
 $SgcTask   = 'SG-Client ChatGPT'
-$Num       = 10
+$Num       = 11
 $Build     = "сборка $Num"
 $PfSvc     = 'ProxiFyreService'
 $GuardDir  = 'C:\ProgramData\ChatGPT-Guard'
@@ -102,7 +106,7 @@ $DirectCfg   = "$SgcData\direct-config.json"
 $DirectTask  = 'VPN Soft direct'
 $DirectProbe = 'vpnsoft-direct-test'
 # Новые программы: обновление добавляет их в уже существующий список один раз. Убрали в меню - больше не вернутся.
-$NewApps     = @('Discord', 'Blizzard', 'Manus')
+$NewApps     = @('Discord', 'Blizzard', 'Manus', 'Chaty')
 $OfferedFile = Join-Path $GuardDir 'offered-apps.txt'
 # Сайты по доменам: YouTube и сайты выбранных сервисов. Политика ProxySettings в Chrome, Edge и Яндекс
 # Браузере: сайты из списка идут в клиент (VPN), остальные - как раньше. Запасного пути нет: клиент не работает - сайт не
@@ -179,6 +183,146 @@ $Forbidden = @('happ', 'happd', 'xray', 'sing-box', 'sg-client', 'sg-xray', 'pro
                'googledrivefs', $Probe, $OldProbe, $DirectId, $DirectProbe)
 $Browsers  = @('chrome', 'msedge', 'firefox', 'opera', 'browser', 'brave', 'vivaldi')
 
+# ---------------------------------------------------------------- журнал: что программа сделала и что случилось
+# Всё, что видно в окне, ответы на вопросы, ошибки с местом в коде. Ссылка доступа и ключи вырезаются до записи. Сбой записи работе не мешает.
+$LogDir  = Join-Path $env:ProgramData 'VPN Soft'
+$LogFile = Join-Path $LogDir 'install.log'
+$secrets = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+$errSeen = $null
+function Add-Secrets($x, [string]$key = '') {      # значения из настроек клиента, которых в журнале быть не должно
+    if ($null -eq $x) { return }
+    if ($x -is [string]) { if ($key -in 'address', 'id', 'pass', 'password', 'publicKey', 'shortId', 'serverName', 'spiderX', 'path', 'host', 'serviceName' -and $x.Length -ge 5) { [void]$secrets.Add($x) }; return }
+    if ($x -is [array]) { foreach ($i in $x) { Add-Secrets $i $key }; return }
+    if ($x -is [Management.Automation.PSCustomObject]) { foreach ($p in $x.PSObject.Properties) { Add-Secrets $p.Value $p.Name } }
+}
+function Add-FileSecrets {
+    foreach ($f in "$Root\sg-client\config.json", "$SgcData\config.json", $CustomCfg, $DirectCfg) {
+        try { if (Test-Path -LiteralPath $f -ErrorAction SilentlyContinue) { Add-Secrets ([IO.File]::ReadAllText($f) | ConvertFrom-Json) } } catch {}
+    }
+}
+function Add-LinkSecrets([string]$s) {
+    try {
+    if ($s.Length -ge 5) { [void]$secrets.Add($s) }
+    foreach ($m in [regex]::Matches($s, '(?<=//|@|[?&](pbk|sid|sni|spx|path|host|serviceName|password)=)[^@?&#]{5,}')) {
+        foreach ($v in $m.Value, ($m.Value -replace ':\d+/?$', ''), [Uri]::UnescapeDataString($m.Value)) { if ($v.Length -ge 5) { [void]$secrets.Add($v) } }
+    }
+    } catch {}
+}
+function Hide-Secrets([string]$t, $list) {
+    $t = $t -replace '(?i)\b(vless|vmess|trojan|ss)://\S+', '[ссылка]' -replace '(client server route: ).*?( via )', '$1[адрес]$2'
+    foreach ($x in @($list | Sort-Object Length -Descending)) { $t = [regex]::Replace($t, [regex]::Escape($x), '[скрыто]', 'IgnoreCase') }
+    return ($t -replace '(?i)\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', '[id]')
+}
+function Write-Journal([string]$t) {
+    try {
+        $rows = @()
+        $new = @(); foreach ($e in $global:Error) { if ([object]::ReferenceEquals($e, $script:errSeen) -or $new.Count -ge 5) { break }; $new = @($e) + $new }
+        foreach ($e in $new) {
+            $i = $e.InvocationInfo; $msg = if ($e.Exception) { $e.Exception.Message } else { "$e" }
+            $rows += "      ошибка внутри: $msg$(if ($i) { " | строка $($i.ScriptLineNumber): $("$($i.Line)".Trim())" })"
+        }
+        if ($t.Trim()) { $rows += $t.Trim() }
+        if ($rows.Count) {
+            if (!(Test-Path -LiteralPath $LogDir)) { [void](New-Item -ItemType Directory -Path $LogDir -Force) }
+            if ((Test-Path -LiteralPath $LogFile) -and (Get-Item -LiteralPath $LogFile).Length -gt 1MB) { Move-Item -LiteralPath $LogFile "$LogFile.old" -Force }
+            $at = Get-Date -Format 'dd.MM.yyyy HH:mm:ss'
+            [IO.File]::AppendAllText($LogFile, (($rows | ForEach-Object { $x = (Hide-Secrets $_ $secrets) -replace '\s*[\r\n]+\s*', ' '; "$at  $($x.Substring(0, [Math]::Min(600, $x.Length)))`r`n" }) -join ''), (New-Object Text.UTF8Encoding $true))
+        }
+    } catch {}
+    if ($global:Error.Count) { $script:errSeen = $global:Error[0] }
+}
+function Write-Host { param([Parameter(Position = 0)]$Object, $ForegroundColor, [switch]$NoNewline)
+    Write-Journal "$Object"
+    Microsoft.PowerShell.Utility\Write-Host @PSBoundParameters
+}
+function Read-Host { param([Parameter(Position = 0)]$Prompt, [switch]$AsSecureString)
+    $a = Microsoft.PowerShell.Utility\Read-Host @PSBoundParameters
+    Write-Journal "$Prompt -> $(if ($AsSecureString) { '(скрыто)' } elseif ($a) { $a } else { 'Enter' })"
+    return $a
+}
+function Get-SacState { return (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -ErrorAction SilentlyContinue).VerifiedAndReputablePolicyState }      # 1 - Windows 11 пускает только известные ей программы
+function Write-JournalStart {
+    Add-FileSecrets
+    $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+    $net = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -ErrorAction SilentlyContinue).Release
+    Write-Journal "======== запуск: $Build$(if ($Install) { ', после обновления' } elseif ($Rollback) { ', откат' }); стоит: $(try { Get-InstalledBuild } catch { '?' }) (0 - ничего)"
+    Write-Journal "Windows $($w.CurrentBuild).$($w.UBR) $($w.DisplayVersion) $($w.EditionID), $env:PROCESSOR_ARCHITECTURE, .NET $net, PowerShell $($PSVersionTable.PSVersion), контроль приложений: $(Get-SacState); папка: $Root"
+}
+# Сбор журналов в files\Журналы\<компьютер>.zip. Работает в фоне, никуда не отправляет, ключи вырезаны. Нельзя записать - молча пропускает.
+function Read-Shared([string]$path, [int]$max) {      # конец файла, даже если его держит другая программа
+    $fs = [IO.File]::Open($path, 'Open', 'Read', [IO.FileShare]'ReadWrite, Delete')
+    try {
+        $head = New-Object byte[] 2; $n = $fs.Read($head, 0, 2)
+        $wide = $n -eq 2 -and $head[0] -eq 255 -and $head[1] -eq 254
+        $from = [Math]::Max([long]0, $fs.Length - $max); $from -= $from % 2
+        [void]$fs.Seek($from, 'Begin')
+        $m = New-Object IO.MemoryStream; $fs.CopyTo($m); $b = $m.ToArray()
+    } finally { $fs.Dispose() }
+    if ($wide) { $t = [Text.Encoding]::Unicode.GetString($b) }
+    else {
+        $skip = 0; if ($from) { $skip = [Array]::IndexOf($b, [byte]10) + 1 }
+        try { $t = (New-Object Text.UTF8Encoding $false, $true).GetString($b, $skip, $b.Length - $skip) } catch { $t = [Text.Encoding]::Default.GetString($b, $skip, $b.Length - $skip) }
+    }
+    return $t.TrimStart([char]0xFEFF)
+}
+function Get-StateText($a) {      # короткое состояние компьютера; каждая строка сама по себе, ошибка в одной не мешает другим
+    $say = { param($name, $do) try { "== $name"; & $do | ForEach-Object { "   $_" } } catch { "   не прочиталось: $($_.Exception.Message)" } }
+    "Собрано $(Get-Date -Format 'dd.MM.yyyy HH:mm:ss'), $($a.Head)"
+    & $say 'меню' { $a.Facts }
+    & $say 'включён с' { (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime }
+    & $say 'служба' { foreach ($n in $a.Svc, 'ndisrd', 'BFE', 'WinDefend') { $s = Get-Service $n -ErrorAction SilentlyContinue; "$n $(if ($s) { "$($s.Status) $($s.StartType)" } else { 'нет' })" } }
+    & $say 'задачи' { foreach ($n in $a.Tasks) { $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue; if ($t) { $i = $t | Get-ScheduledTaskInfo; "$n $($t.State), запуск $($i.LastRunTime), код $($i.LastTaskResult)" } else { "$n нет" } } }
+    & $say 'файлы' { foreach ($f in $a.Files) { $i = Get-Item -LiteralPath $f -ErrorAction SilentlyContinue; "$f $(if ($i) { "$($i.Length) от $($i.LastWriteTime)" } else { 'нет' })" } }
+    & $say 'политики браузеров' { foreach ($k in $a.Policies) { $i = Get-Item -LiteralPath $k -ErrorAction SilentlyContinue; "$k : $(if ($i) { @($i.GetValueNames()) -join ', ' } else { 'нет' })" } }
+    & $say 'программы из списка' { "в списке: $($a.Apps -join ', ')"
+        foreach ($r in 'HKLM:\SOFTWARE', 'HKLM:\SOFTWARE\WOW6432Node', 'HKCU:\SOFTWARE') { Get-ChildItem "$r\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue | ForEach-Object { $n = [string]$_.GetValue('DisplayName'); if ($n -and @($a.Apps | Where-Object { $n -like "*$_*" }).Count) { "стоит: $n $($_.GetValue('DisplayVersion'))" } } }
+        Get-ChildItem 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages' -ErrorAction SilentlyContinue | ForEach-Object { $n = $_.PSChildName; if (@($a.Apps | Where-Object { $n -like "*$_*" }).Count) { "стоит: $n" } } }
+    & $say 'сеть' { Get-NetAdapter -ErrorAction Stop | ForEach-Object { "$($_.Name) | $($_.InterfaceDescription) | $($_.Status)" }
+        Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | ForEach-Object { "маршрут: $($_.InterfaceAlias) через $($_.NextHop), метрика $($_.RouteMetric)" }
+        $p = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue; "прокси Windows: $([int]$p.ProxyEnable), сценарий: $([bool]$p.AutoConfigURL)" }
+    & $say 'процессы' { Get-Process sg-client, vpnsoft-direct, ProxiFyre, GoogleDriveFS, Happ, happd, chrome, msedge -ErrorAction SilentlyContinue | Group-Object Name | ForEach-Object { "$($_.Name) $($_.Count)" } }
+    & $say 'Защитник' { $m = Get-MpComputerStatus -ErrorAction Stop; "включён: $($m.AntivirusEnabled), постоянная защита: $($m.RealTimeProtectionEnabled)"
+        Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { "$($_.Resources)" -match 'sg-client|xray|proxifyre|VPN Soft|ChatGPT-Guard|vpnsoft' } | Select-Object -Last 10 | ForEach-Object { "$($_.InitialDetectionTime) $($_.Resources -join '; ')" } }
+}
+function Save-LogPack($a) {
+    try {
+        Add-Type -AssemblyName System.IO.Compression
+        $m = New-Object IO.MemoryStream
+        $z = New-Object IO.Compression.ZipArchive $m, ([IO.Compression.ZipArchiveMode]::Create), $true
+        $put = { param($name, $text) $st = $z.CreateEntry($name).Open(); $b = (New-Object Text.UTF8Encoding $true).GetPreamble() + [Text.Encoding]::UTF8.GetBytes((Hide-Secrets $text $a.Secrets)); $st.Write($b, 0, $b.Length); $st.Dispose() }
+        & $put 'состояние.txt' ((Get-StateText $a) -join "`r`n")
+        $used = @{}
+        foreach ($mask in $a.Logs) {
+            foreach ($f in @(Get-ChildItem -Path $mask -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 6)) {
+                if ($used[$f.Name]) { continue }; $used[$f.Name] = $true
+                try { & $put $f.Name (Read-Shared $f.FullName 400000) } catch { & $put "$($f.Name).нет.txt" $_.Exception.Message }
+            }
+        }
+        $z.Dispose()
+        [void](New-Item -ItemType Directory -Force -Path (Split-Path $a.To -Parent) -ErrorAction Stop)
+        [IO.File]::WriteAllBytes("$($a.To).new", $m.ToArray())
+        Move-Item -LiteralPath "$($a.To).new" $a.To -Force -ErrorAction Stop
+    } catch {}
+}
+function Start-LogPack($facts) {      # в фоне: меню не ждёт
+    try {
+        $apps = @(try { Get-SelectedApps | ForEach-Object { $_ } } catch {})
+        if ($pack -and !$pack.Ar.IsCompleted) { return $pack }
+        if ($pack) { $pack.Ps.Dispose() }
+        Add-FileSecrets
+        $a = @{ To = (Join-Path $Root "Журналы\$env:COMPUTERNAME.zip"); Head = "$Build, стоит $(try { Get-InstalledBuild } catch { '?' }), выход $ExitName"; Secrets = @($secrets)
+            Facts = @($(if ($facts) { $facts.Keys | Sort-Object | ForEach-Object { "$_ = $($facts[$_])" } })); Svc = $PfSvc; Tasks = @($SgcTask, $GuardTask, $DirectTask); Apps = $apps
+            Files = @("$SgcProg\sg-client.exe", "$SgcData\config.json", "$GuardDir\guard.ps1", "$GuardDir\guard.alive", $OffFile, (Get-PfConfigPath), $TrayLnk)
+            Policies = @(foreach ($r in $PolicyRoot, $PolicyUser) { foreach ($k in $YtKeys.Values) { "$r\$k" } })
+            Logs = @("$LogFile*", "$GuardDir\guard.log*", "$TrayDir\*.log", "$TrayDir\tray-state.txt", (Join-Path (Split-Path (Get-PfConfigPath) -Parent) 'logs\*.txt'), "$env:TEMP\ProxiFyre_*.log") }
+        $code = (@('Hide-Secrets', 'Read-Shared', 'Get-StateText', 'Save-LogPack') | ForEach-Object { "function $_ {" + (Get-Item "function:$_").Definition + '}' }) -join "`n"
+        $ps = [powershell]::Create()
+        [void]$ps.AddScript('param($a)' + "`n$code`nSave-LogPack `$a").AddArgument($a)
+        return @{ Ps = $ps; Ar = $ps.BeginInvoke() }
+    } catch { return $null }
+}
+function Wait-LogPack([int]$ms) { try { if ($pack) { [void]$pack.Ar.AsyncWaitHandle.WaitOne($ms) } } catch {} }
+
 function Ok($t)    { Write-Host "  [OK] $t" -ForegroundColor Green }
 function Bad($t)   { Write-Host "  [!!] $t" -ForegroundColor Red }
 function Info($t)  { Write-Host "  [i]  $t" -ForegroundColor Yellow }
@@ -202,12 +346,12 @@ function Expand-AppRules($apps) {
     foreach ($a in $apps) { if ($a -and $a -notin $PlainApps) { "\$a"; "\.$a" } }
     foreach ($a in $AppMasks.Keys) { if ($apps -contains $a) { $AppMasks[$a] } }
 }
-# Эти программы показываются, только если они есть на компьютере или уже в списке
+# Chaty в правиле всегда: поставят её позже - она сразу пойдёт через выход. А показывается, только если она есть на компьютере.
 function Test-AppHere([string]$app) { return ($app -ne 'Chaty' -or (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Chaty'))) }
 function Test-DirectHere { return [bool]((Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA "Programs\$DirectApp")) -or (Get-DirectState) -ne 'none') }
 function Get-InstallApps {
     $selected = Get-SelectedApps
-    if ($null -eq $selected) { return ,@($DefaultApps | Where-Object { Test-AppHere $_ }) }
+    if ($null -eq $selected) { return ,@($DefaultApps) }
     $offered = @(Get-OfferedApps)
     foreach ($n in $NewApps) { if ($n -notin $offered -and $n -notin $selected) { [void]$selected.Add($n) } }
     return ,$selected
@@ -807,6 +951,7 @@ function Install-SgClient {
     Start-Sleep -Seconds 1
     New-Item -ItemType Directory -Force -Path $SgcProg, $SgcData | Out-Null
     Copy-Item "$src\sg-client.exe" $SgcProg -Force
+    if (!(Test-Path "$SgcProg\sg-client.exe")) { Bad 'Windows не дала положить клиент Xray. Откройте «Безопасность Windows», «Журнал защиты» и посмотрите, что там написано.'; return $false }
     if (Test-Path "$src\LICENSE") { Copy-Item "$src\LICENSE" $SgcProg -Force }
     if (Test-Path $CustomCfg) { Copy-Item $CustomCfg "$SgcData\config.json" -Force; Info "клиент: свой сервер выхода - $ExitName" }
     else { Copy-Item "$src\$file" "$SgcData\config.json" -Force }
@@ -931,11 +1076,19 @@ function Install-ProxiFyre {
     Info "ставлю $($setup.Name) (1-2 минуты, окон не будет)..."
     Unblock-File $setup.FullName -ErrorAction SilentlyContinue
     $p = Start-Process $setup.FullName -ArgumentList '/quiet /norestart' -Wait -PassThru
-    if ($p.ExitCode -eq 3010) { Info 'ProxiFyre установлен, Windows просит перезагрузку - перезагрузите компьютер после настройки' }
-    elseif ($p.ExitCode -ne 0) { Bad "установщик ProxiFyre завершился с кодом $($p.ExitCode)" }
+    $reboot = $p.ExitCode -in 3010, 1641
+    if ($p.ExitCode -ne 0) { Info "установщик ProxiFyre закончил с кодом $($p.ExitCode)" }
     Start-Sleep -Seconds 2
-    if (Get-Service $PfSvc -ErrorAction SilentlyContinue) { Ok 'ProxiFyre установлен'; return $true }
-    Bad 'служба ProxiFyre не появилась'; return $false
+    if (Get-Service $PfSvc -ErrorAction SilentlyContinue) {
+        Ok "ProxiFyre установлен$(if ($reboot) { '. Windows просит перезагрузку: сделайте её после установки' })"
+        # его сетевой драйвер на несколько секунд отключает сеть: дальше нужна связь
+        $u = (Get-Date).AddSeconds(60)
+        while (!(Get-PhysicalGateway) -and (Get-Date) -lt $u) { Start-Sleep -Seconds 1 }
+        return $true
+    }
+    if ($reboot) { Bad 'Windows просит перезагрузку. Перезагрузите компьютер, откройте VPN Soft и нажмите 1 ещё раз.' }
+    else { Bad "ProxiFyre не установился$(if ($p.ExitCode -eq 1618) { ': Windows сейчас ставит что-то другое. Подождите и повторите' })." }
+    return $false
 }
 
 # ---------------------------------------------------------------- всё нужное для установки: программы Xray и ProxiFyre, ссылка доступа
@@ -967,6 +1120,8 @@ function Get-Parts {
                 Save-Bytes (Join-Path $Root "sg-client\$($p[1])") $m.ToArray()
             }
         } finally { $z.Dispose() }
+        Start-Sleep -Seconds 1
+        if ((Get-Sha $exe) -ne $XrayExe) { throw 'Windows убрала скачанный клиент Xray. Откройте «Безопасность Windows», «Журнал защиты» и посмотрите, что там написано' }
     }
     $setup = Join-Path $Root ($PfUrl.Split('/')[-1])
     if (!(Get-Service $PfSvc -ErrorAction SilentlyContinue) -and (Get-Sha $setup) -ne $PfSha) {
@@ -979,7 +1134,7 @@ function Get-Parts {
 }
 function Read-Hidden([string]$q) {      # ссылка доступа - это ключ: на экране вместо неё звёздочки
     $p = [Runtime.InteropServices.Marshal]::SecureStringToBSTR((Read-Host $q -AsSecureString))
-    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($p).Trim() } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p) }
+    try { $s = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($p).Trim(); Add-LinkSecrets $s; return $s } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p) }
 }
 function Read-AccessLink {
     Write-Host ''
@@ -988,6 +1143,7 @@ function Read-AccessLink {
     $s = Read-Hidden '  Ссылка'
     if (!$s) { $s = "$(Get-Clipboard -Raw -ErrorAction SilentlyContinue)".Trim() }
     if (!$s) { throw 'ссылка не скопирована' }
+    Add-LinkSecrets $s
     return $s
 }
 function Measure-Config([string]$json) {      # адрес выхода через эти настройки: отдельный клиент на свободном порту, установленное не задето
@@ -1015,6 +1171,7 @@ function Measure-Config([string]$json) {      # адрес выхода чере
 function Initialize-Install {      # до любых изменений на компьютере: файлы на месте, ссылка рабочая, адрес выхода известен
     try {
         if (![Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { throw 'нужна 64-разрядная Windows на обычном процессоре, не ARM' }
+        if (!(Test-Path "$env:SystemRoot\System32\curl.exe")) { throw 'нужна Windows 10 версии 1803 или новее' }
         Get-Parts
         $file = Join-Path $Root 'sg-client\config.json'
         $json = ''; $name = $StdName
@@ -1038,7 +1195,9 @@ function Initialize-Install {      # до любых изменений на к�
         $script:StdIp = $script:ExitIp = $ip; $script:StdName = $script:ExitName = $name
         Ok "Сервер отвечает, сайты увидят адрес $ip"
         return $true
-    } catch { Bad "Не установлено: $(Get-ErrText $_). На компьютере ничего не изменилось."; return $false }
+    } catch { Bad "Не установлено: $(Get-ErrText $_). На компьютере ничего не изменилось."
+        if ((Get-SacState) -eq 1) { Info 'В Windows включено «Интеллектуальное управление приложениями». Оно может не пускать клиент Xray: у него нет подписи.' }
+        return $false }
 }
 
 # ---------------------------------------------------------------- общий код меню и Стража: какие процессы под правилом и как их закрыть
@@ -2003,7 +2162,7 @@ function Install-Tray {
 
 # ---------------------------------------------------------------- проверка
 function Get-AppRows($selected) {
-    $groups = @($AppGroups | Where-Object { $g = $_; @($g | Where-Object { $_ -in $selected -or (Test-AppHere $_) }).Count } | ForEach-Object { ,$_ })
+    $groups = @($AppGroups | Where-Object { $g = $_; @($g | Where-Object { Test-AppHere $_ }).Count } | ForEach-Object { ,$_ })
     foreach ($custom in $selected) {
         if ($custom -notin $DefaultApps) { $groups += ,@($custom) }
     }
@@ -2543,7 +2702,7 @@ function Start-BackInstaller([string]$text) {      # ключей в этой п
         return $p.ExitCode
     } finally { Remove-Item -LiteralPath $BackDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
-function Get-AppText($apps) { return (@($apps) -replace '^Blizzard$', 'Blizzard (Battle.net и World of Warcraft)') -join ', ' }
+function Get-AppText($apps) { return (@($apps | Where-Object { Test-AppHere $_ }) -replace '^Blizzard$', 'Blizzard (Battle.net и World of Warcraft)') -join ', ' }
 function Invoke-RollbackBuild([int]$n) {
     $BackName = "сборка $n"
     Title "Вернуть прежнюю сборку ($BackName)"
@@ -2609,7 +2768,7 @@ function Invoke-InstallAll([bool]$ask = $true) {
         if ($direct -eq 'on' -or ($direct -eq 'none' -and (Test-DirectHere))) { $direct = if (Install-Direct) { 'on' } else { 'none' } }      # не запустился - WorkDesk идёт как раньше
         [void](Close-Listed $names)
         Write-Host '  2/5 ProxiFyre...'
-        if (-not (Install-ProxiFyre)) { Bad 'без ProxiFyre дальше нельзя'; return }
+        if (-not (Install-ProxiFyre)) { Info 'Установка остановлена, программы из списка работают как раньше.'; return }
         [void](Close-Listed $names)
         Write-Host '  3/5 правило (список программ)...'
         Write-PfConfig $extra (Get-BlockPaths (Expand-AppRules $extra))
@@ -2910,8 +3069,10 @@ function Invoke-Exe([string]$exe, [string]$arguments, [int]$waitMs = 30000) {
     try {
         if (!$pr.WaitForExit($waitMs)) {
             try { $pr.Kill() } catch {}
+            Write-Journal "      $(Split-Path $exe -Leaf): не ответил за $($waitMs / 1000) с"
             return [pscustomobject]@{ Code=28; Out=''; Err='timeout' }
         }
+        if ($pr.ExitCode) { Write-Journal "      $(Split-Path $exe -Leaf): код $($pr.ExitCode) $($err.Result.Trim())" }
         [pscustomobject]@{ Code = $pr.ExitCode; Out = $out.Result.Trim(); Err = ($err.Result.Trim() -replace '\s+', ' ') }
     } finally { $pr.Dispose() }
 }
@@ -3587,7 +3748,7 @@ function Get-MenuLines($s, [int]$installed, [int]$remote) {
     ,@('Cyan', "  VPN SOFT, сборка $(if ($installed -gt 0) { $installed } else { $Num })")
     ,@($color, "  $text")
     if ($new) { ,@('Yellow', "  Вышла новая версия: сборка $new") }
-    elseif ($color -eq 'Red') { ,@('Gray', '  Исправить: 4, затем 2') }
+    elseif ($color -eq 'Red' -and $installed) { ,@('Gray', '  Исправить: 4, затем 2') }
     ,@('Gray', '')
     if (!$installed) { ,@('White', '  1  Установить (программы из списка закроются)') } elseif ($new) { ,@('White', '  1  Обновить (программы из списка закроются)') }
     if ($installed) {
@@ -3647,12 +3808,17 @@ function Invoke-MoreMenu {
 # Пока установлена версия под прежним именем, проверки идут с её контрольной программой: новой в правиле ещё нет.
 try { $n = @(Get-RuleNames); if ($OldProbe -in $n -and $Probe -notin $n) { $Probe = $OldProbe } } catch {}
 
-if ($Rollback) { Invoke-RollbackAny; Write-Host ''; [void](Read-Host 'Enter - закрыть'); exit }
-if ($Install) { if (Save-Previous) { Invoke-InstallAll $false }; Write-Host ''; [void](Read-Host 'Enter - в меню') }
+$pack = $null
+Write-JournalStart
+[void](Register-EngineEvent PowerShell.Exiting -Action { Write-Journal 'окно закрыто' })      # заодно пишет последнюю ошибку, если программа упала
+
+if ($Rollback) { Invoke-RollbackAny; $pack = Start-LogPack; Wait-LogPack 20000; Write-Host ''; [void](Read-Host 'Enter - закрыть'); exit }
+if ($Install) { if (Save-Previous) { Invoke-InstallAll $false }; $pack = Start-LogPack; Write-Host ''; [void](Read-Host 'Enter - в меню') }
 
 $check = Start-ReleaseCheck
 $remote = 0
 $s = $null
+$shown = $false
 while ($true) {
     if (!$s) {
         $installed = Get-InstalledBuild
@@ -3660,9 +3826,11 @@ while ($true) {
         $probeJob = $null
         if ($s.Client -and !$s.Off) { $probeJob = Start-ExitProbe 1; if ($probeJob) { $s.Exit = 'Pending' } }
     }
+    $lines = @(Get-MenuLines $s $installed $remote)
+    if (!$shown) { $pack = Start-LogPack $s; Write-Journal "меню: $(($lines | Select-Object -First 3 | ForEach-Object { $_[1].Trim() }) -join ' | ')"; $shown = $true }
     Clear-Host
     Write-Host ''
-    foreach ($l in @(Get-MenuLines $s $installed $remote)) { Write-Host $l[1] -ForegroundColor $l[0] }
+    foreach ($l in $lines) { Microsoft.PowerShell.Utility\Write-Host $l[1] -ForegroundColor $l[0] }
     $choice = Read-Choice {
         if ($check -and $check.Ar.IsCompleted) { $script:remote = Complete-ReleaseCheck $check; $script:check = $null; if ($script:remote -gt $Num) { return $true } }
         if ($probeJob -and $probeJob.P.HasExited) {
@@ -3674,7 +3842,8 @@ while ($true) {
         return $false
     }
     if ($choice -eq 'redraw') { continue }
-    if ($choice -eq '') { exit }
+    if ($choice -eq '') { Wait-LogPack 4000; exit }
+    Write-Journal "нажато $choice"
     if ($choice -notin '1', '2', '3', '4') { continue }
     if ($choice -in '1', '2', '3' -and -not (Save-Previous)) { Wait-Menu; $s = $null; continue }      # до первого изменения - копия прежней версии
     switch ($choice) {
@@ -3687,5 +3856,5 @@ while ($true) {
         '3' { if ($installed) { Invoke-AppsMenu } }
         '4' { if (Save-Previous) { Invoke-MoreMenu } else { Wait-Menu } }
     }
-    $s = $null
+    $s = $null; $shown = $false
 }

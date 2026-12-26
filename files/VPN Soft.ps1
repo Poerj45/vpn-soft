@@ -30,7 +30,7 @@ $Port      = 10818
 $SgcProg   = 'C:\Program Files\SG-Client'
 $SgcData   = 'C:\ProgramData\SG-Client'
 $SgcTask   = 'SG-Client ChatGPT'
-$Num       = 12
+$Num       = 13
 $Build     = "сборка $Num"
 $PfSvc     = 'ProxiFyreService'
 $GuardDir  = 'C:\ProgramData\ChatGPT-Guard'
@@ -68,8 +68,11 @@ $AppGroups = @(
     ,@('Manus')      # вместе с Cue
     ,@('Telegram')
     ,@('Microsoft Store')      # только окно Store: загрузку и установку ведут службы Windows, они идут как раньше
+    ,@('RuTracker')      # только сайт
 )
 $DefaultApps = @($AppGroups | ForEach-Object { $_ })
+# Только сайт, программы нет. Имя не ищется в путях ($siteNames в $MatchCode, там его тоже вписать): папку могут звать так же.
+$SiteOnly    = @('RuTracker')
 $CodexHelpers = @('codex-computer-use-swift','codex-windows-sandbox-server','codex-windows-sandbox-service')
 # Старые общие маски перекрывают оба приложения. Сохраняем их только при выборе обоих.
 $SharedMasks = @('C:\Program Files\WindowsApps\OpenAI.', '\OpenAI\')
@@ -98,7 +101,7 @@ $AppMasks = [ordered]@{
 }
 # Для этих имён папка «\имя» без продолжения не пишется: «\Manus» поймала бы чужую программу Manuskript. Их папки - в $AppMasks.
 # Имя «Telegram» Страж и запрет Windows не ищут в пути совсем (Test-Match, Find-ProgramExe): только маски.
-$PlainApps = @('Manus', 'Telegram', 'Microsoft Store')
+$PlainApps = @('Manus', 'Telegram', 'Microsoft Store') + $SiteOnly
 $AllMasks = @($AppMasks.Values | ForEach-Object { $_ } | Select-Object -Unique)
 # Прямой выход. Правило - по имени WorkDesk.exe и всему, что он запустил: сам WorkDesk работает в pythonw.exe,
 # и так другие программы на Python не задеваются. Вторая строка - папка пробного браузера WorkDesk.
@@ -112,7 +115,7 @@ $DirectCfg   = "$SgcData\direct-config.json"
 $DirectTask  = 'VPN Soft direct'
 $DirectProbe = 'vpnsoft-direct-test'
 # Новые программы: обновление добавляет их в уже существующий список один раз. Убрали в меню - больше не вернутся.
-$NewApps     = @('Discord', 'Blizzard', 'Manus', 'Chaty', 'Telegram', 'Microsoft Store')
+$NewApps     = @('Discord', 'Blizzard', 'Manus', 'Chaty', 'Telegram', 'Microsoft Store', 'RuTracker')
 $OfferedFile = Join-Path $GuardDir 'offered-apps.txt'
 # Сайты по доменам: YouTube и сайты выбранных сервисов. Политика ProxySettings в Chrome, Edge и Яндекс
 # Браузере: сайты из списка идут в клиент (VPN), остальные - как раньше. Запасного пути нет: клиент не работает - сайт не
@@ -120,12 +123,6 @@ $OfferedFile = Join-Path $GuardDir 'offered-apps.txt'
 $PolicyRoot = 'HKLM:\SOFTWARE\Policies'
 $PolicyUser = 'HKCU:\SOFTWARE\Policies'
 $YtFile     = Join-Path $GuardDir 'youtube.json'
-# Службы, без которых Microsoft Store не ставит программы. Меняются только по пункту меню, прежние значения - в $StoreFile.
-$SvcKey     = 'HKLM:\SYSTEM\CurrentControlSet\Services'
-$StoreFile  = Join-Path $GuardDir 'store-services.json'
-$StoreSvc   = @('InstallService', 'wuauserv', 'UsoSvc', 'BITS', 'DoSvc', 'ClipSVC', 'AppXSvc', 'LicenseManager', 'TokenBroker', 'wlidsvc')
-$StorePolicy = [ordered]@{ 'Microsoft\WindowsStore' = @('RemoveWindowsStore', 'DisableStoreApps')
-                           'Microsoft\Windows\WindowsUpdate' = @('DisableWindowsUpdateAccess', 'DoNotConnectToWindowsUpdateInternetLocations') }
 $YtMark     = '/*VPN Soft YouTube*/'
 $YtKeys     = [ordered]@{ 'Chrome' = 'Google\Chrome'; 'Edge' = 'Microsoft\Edge'; 'Яндекс Браузер' = 'YandexBrowser' }
 $YtDomains  = @('youtube.com', 'youtu.be', 'youtube-nocookie.com', 'youtubekids.com', 'googlevideo.com', 'ytimg.com', 'ggpht.com', 'yt.be',
@@ -161,10 +158,11 @@ $SiteDomains = [ordered]@{
     'Telegram'    = @('telegram.org', 't.me', 'telegram.me', 'telegram.dog', 'telegram.space', 'tg.dev', 'tx.me', 'telesco.pe', 'telegra.ph',
                       'graph.org', 'tdesktop.com', 'cdn-telegram.org', 'telegram-cdn.org', 'comments.app', 'contest.com', 'fragment.com',
                       'quiz.directory', 'usercontent.dev')
+    'RuTracker'   = @('rutracker.org', 'rutracker.net', 'rutracker.nl', 'rutracker.cc', 'rutracker.wiki', 't-ru.org')
 }
 # Страница «вы человек»: без неё вход на эти сайты может не пройти.
 $HumanSites  = @('challenges.cloudflare.com', 'hcaptcha.com')
-$HumanApps   = @('Claude', 'ChatGPT', 'Codex', 'Kimi', 'Devin', 'Discord', 'Manus')
+$HumanApps   = @('Claude', 'ChatGPT', 'Codex', 'Kimi', 'Devin', 'Discord', 'Manus', 'RuTracker')
 # Страницы, где бывает голос: политика WebRtcIPHandlingUrl запрещает на них UDP мимо прокси. Голос по TCP идёт на голый IP,
 # его ловит правило ipLit в Get-YtPac.
 $VoicePages = [ordered]@{
@@ -293,7 +291,6 @@ function Get-StateText($a) {      # короткое состояние комп
     & $say 'программы из списка' { "в списке: $($a.Apps -join ', ')"
         foreach ($r in 'HKLM:\SOFTWARE', 'HKLM:\SOFTWARE\WOW6432Node', 'HKCU:\SOFTWARE') { Get-ChildItem "$r\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue | ForEach-Object { $n = [string]$_.GetValue('DisplayName'); if ($n -and @($a.Apps | Where-Object { $n -like "*$_*" }).Count) { "стоит: $n $($_.GetValue('DisplayVersion'))" } } }
         Get-ChildItem 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages' -ErrorAction SilentlyContinue | ForEach-Object { $n = $_.PSChildName; if (@($a.Apps | Where-Object { $n -like "*$_*" }).Count) { "стоит: $n" } } }
-    & $say 'Microsoft Store' { $a.Store }
     & $say 'сеть' { Get-NetAdapter -ErrorAction Stop | ForEach-Object { "$($_.Name) | $($_.InterfaceDescription) | $($_.Status)" }
         Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | ForEach-Object { "маршрут: $($_.InterfaceAlias) через $($_.NextHop), метрика $($_.RouteMetric)" }
         $p = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue; "прокси Windows: $([int]$p.ProxyEnable), сценарий: $([bool]$p.AutoConfigURL)" }
@@ -329,8 +326,6 @@ function Start-LogPack($facts) {      # в фоне: меню не ждёт
         Add-FileSecrets
         $a = @{ To = (Join-Path $Root "Журналы\$env:COMPUTERNAME.zip"); Head = "$Build, стоит $(try { Get-InstalledBuild } catch { '?' }), выход $ExitName"; Secrets = @($secrets)
             Facts = @($(if ($facts) { $facts.Keys | Sort-Object | ForEach-Object { "$_ = $($facts[$_])" } })); Svc = $PfSvc; Tasks = @($SgcTask, $GuardTask, $DirectTask); Apps = $apps
-            Store = @(try { $t = Get-StoreTrouble; "службы выключены: $($t.Off -join ', ')"; "служб нет: $($t.Missing -join ', ')"; "политики: $($t.Policy -join ', ')"; "меняли мы: $(@((Read-StoreFile).Keys) -join ', ')"
-                    $g = Get-ItemProperty 'HKCU:\Control Panel\International\Geo' -ErrorAction SilentlyContinue; "регион Windows: $($g.Nation) $($g.Name)" } catch { "не прочиталось: $($_.Exception.Message)" })
             Files = @("$SgcProg\sg-client.exe", "$SgcData\config.json", "$GuardDir\guard.ps1", "$GuardDir\guard.alive", $OffFile, (Get-PfConfigPath), $TrayLnk)
             Policies = @(foreach ($r in $PolicyRoot, $PolicyUser) { foreach ($k in $YtKeys.Values) { "$r\$k" } })
             Logs = @("$LogFile*", "$GuardDir\guard.log*", "$TrayDir\*.log", "$TrayDir\tray-state.txt", (Join-Path (Split-Path (Get-PfConfigPath) -Parent) 'logs\*.txt'), "$env:TEMP\ProxiFyre_*.log") }
@@ -710,79 +705,6 @@ function Write-YtFile([bool]$on, $created, $rtc) {
     New-Item -ItemType Directory -Force -Path (Split-Path $YtFile -Parent) | Out-Null
     $o = @{ on = $on; created = @($created | Where-Object { $_ } | Sort-Object -Unique); rtc = @($rtc | Where-Object { $_ } | Sort-Object -Unique) }
     [IO.File]::WriteAllText($YtFile, ($o | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false))
-}
-# ---------------------------------------------------------------- службы для Microsoft Store
-function Get-StoreTrouble {      # только чтение: выключенные службы, отсутствующие службы, мешающие политики
-    $t = @{ Off = @(); Missing = @(); Policy = @() }
-    foreach ($n in $StoreSvc) {
-        if (!(Test-Path -LiteralPath "$SvcKey\$n")) { $t.Missing += $n }
-        elseif ((Get-ItemProperty -LiteralPath "$SvcKey\$n" -ErrorAction SilentlyContinue).Start -eq 4) { $t.Off += $n }
-    }
-    foreach ($k in $StorePolicy.Keys) { foreach ($v in $StorePolicy[$k]) { foreach ($r in $PolicyRoot, $PolicyUser) {
-        if ((Test-Path -LiteralPath "$r\$k") -and (Get-ItemProperty -LiteralPath "$r\$k" -ErrorAction SilentlyContinue).$v -eq 1 -and $v -notin $t.Policy) { $t.Policy += $v }
-    } } }
-    return $t
-}
-function Get-StoreText($t) {      # одна строка или пусто
-    $p = @()
-    if ($t.Off.Count) { $p += "в Windows выключены службы ($($t.Off -join ', ')). Включить: 4 Ещё, затем 5" }
-    if ($t.Missing.Count) { $p += "в этой Windows нет служб ($($t.Missing -join ', ')), VPN Soft их не вернёт" }
-    if ($t.Policy.Count) { $p += "мешает настройка Windows ($($t.Policy -join ', ')), VPN Soft её не меняет" }
-    if ($p.Count) { return "Microsoft Store может не ставить программы: $($p -join '; ')." }
-}
-function Show-StoreTrouble {
-    try { if ('Microsoft Store' -in @(Get-SelectedApps | ForEach-Object { $_ })) { $x = Get-StoreText (Get-StoreTrouble); if ($x) { Info $x } } } catch {}
-}
-function Read-StoreFile {      # память: служба -> её прежнее значение Start; нечитаемый файл - ошибка, а не «пусто»
-    $m = [ordered]@{}
-    if (Test-Path -LiteralPath $StoreFile) {
-        $j = Get-Content -LiteralPath $StoreFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        foreach ($x in $j.PSObject.Properties) { if ($x.Name -in $StoreSvc -and $x.Value -in 2, 3, 4) { $m[$x.Name] = [int]$x.Value } }
-    }
-    return $m
-}
-function Write-StoreFile($m) {
-    if (!$m.Count) { Remove-Item -LiteralPath $StoreFile -Force -ErrorAction SilentlyContinue; return }
-    New-Item -ItemType Directory -Force -Path (Split-Path $StoreFile -Parent) -ErrorAction Stop | Out-Null
-    [IO.File]::WriteAllText($StoreFile, ($m | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false))
-}
-function Get-SvcStart([string]$n) { return (Get-ItemProperty -LiteralPath "$SvcKey\$n" -ErrorAction SilentlyContinue).Start }
-function Invoke-Sc([string]$n, [string]$mode) { & "$env:SystemRoot\System32\sc.exe" config $n start= $mode | Out-Null }
-function Set-SvcStart([string]$n, [int]$to) {      # 'sc' - обычным путём, 'reg' - через реестр (нужна перезагрузка), '' - не вышло
-    try { Invoke-Sc $n @{ 2 = 'auto'; 3 = 'demand'; 4 = 'disabled' }[$to] } catch {}
-    if ((Get-SvcStart $n) -eq $to) { return 'sc' }
-    try { Set-ItemProperty -LiteralPath "$SvcKey\$n" -Name Start -Value $to -ErrorAction Stop } catch {}
-    if ((Get-SvcStart $n) -eq $to) { return 'reg' }
-    return ''
-}
-function Enable-StoreServices {
-    Title 'Службы для Microsoft Store'
-    $off = @((Get-StoreTrouble).Off)
-    if (!$off.Count) { Info 'Выключенных служб нет, ничего не изменено.'; return }
-    try {
-        $mem = Read-StoreFile
-        foreach ($n in $off) { if (!$mem.Contains($n)) { $mem[$n] = 4 } }
-        Write-StoreFile $mem      # память раньше изменений
-    } catch { Bad "Прежние значения не сохранились, поэтому ничего не изменено: $(Get-ErrText $_)"; return }
-    $bad = @(); $reg = $false
-    foreach ($n in $off) { $r = Set-SvcStart $n 3; if (!$r) { $bad += $n; $mem.Remove($n) } elseif ($r -eq 'reg') { $reg = $true } }
-    try { Write-StoreFile $mem } catch {}
-    $done = @($off | Where-Object { $_ -notin $bad })
-    if ($done.Count) { Ok "Включены: $($done -join ', '). Windows сама запустит их, когда понадобятся. Вернуть как было: 4 Ещё, затем 5." }
-    if ($bad.Count) { Bad "Windows не дала включить: $($bad -join ', ')." }
-    if ($reg) { Info 'Перезагрузите компьютер, иначе часть служб не заработает.' }
-}
-function Restore-StoreServices {      # как были до нашего пункта; что потом поменял кто-то другой, не трогаем
-    try { $mem = Read-StoreFile } catch { Bad "Память о службах Windows не читается, службы не изменены: $StoreFile"; return }
-    if (!$mem.Count) { return }
-    $bad = @(); $reg = $false
-    foreach ($n in @($mem.Keys)) {
-        if ((Get-SvcStart $n) -eq 3) { $r = Set-SvcStart $n $mem[$n]; if (!$r) { $bad += $n; continue }; if ($r -eq 'reg') { $reg = $true } }
-        $mem.Remove($n)
-    }
-    try { Write-StoreFile $mem } catch {}
-    if ($bad.Count) { Bad "Windows не дала вернуть службы: $($bad -join ', ')." } else { Ok 'Службы Windows возвращены как были.' }
-    if ($reg) { Info 'Перезагрузите компьютер, чтобы это подействовало.' }
 }
 function Get-SiteBrowsers { @($YtKeys.Keys | Where-Object { $YtKeys[$_] -ne 'YandexBrowser' -or (Test-YandexInstalled) }) }
 function Get-YtState {      # YouTube: on, off или foreign - для меню и строки состояния
@@ -1307,10 +1229,11 @@ function Find-ManagedProxy($config) {
 }
 $never = @('System', 'Idle', 'smss', 'csrss', 'wininit', 'winlogon', 'services', 'lsass', 'svchost', 'explorer', 'dwm',
            'ProxiFyre', 'sg-client', 'vpnsoft-direct', 'Happ', 'happd', 'xray', 'sing-box', 'GoogleDriveFS')
+$siteNames = @('telegram', 'rutracker')
 function Test-Match([string]$path, $names) {
     $path = $path -replace 'manus(?=[ck]rip|k)', ''      # Manuskript and "manuscript" are not Manus
     # the bare name telegram is skipped: Downloads\Telegram Desktop holds files of other programs, the masks do the job
-    foreach ($x in $names) { if ($x -and $x -ne 'telegram' -and $path.IndexOf($x, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }
+    foreach ($x in $names) { if ($x -and $siteNames -notcontains $x -and $path.IndexOf($x, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }
     return $false
 }
 # does the ProxiFyre rule itself know this file: a name without a backslash is the whole exe name, with a backslash - a part of the path
@@ -1445,7 +1368,7 @@ function Test-Blockable([string]$path, $names) {
 # Self-contained: the guard runs it in a background runspace. Outputs full paths; unreadable folders are skipped.
 function Find-ProgramExe {
     param($names)
-    $hit = { param([string]$s) $s = $s -replace 'manus(?=[ck]rip|k)', ''; foreach ($x in $names) { if ($x -and $x -ne 'telegram' -and $s.IndexOf([string]$x, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }; return $false }
+    $hit = { param([string]$s) $s = $s -replace 'manus(?=[ck]rip|k)', ''; foreach ($x in $names) { if ($x -and $siteNames -notcontains $x -and $s.IndexOf([string]$x, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }; return $false }
     $profiles = @()
     try {
         $profiles = @(Get-ChildItem 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -ErrorAction Stop |
@@ -1913,7 +1836,7 @@ function Update-Prefetch($names) {
     $script:scanAt = Get-Date
     try {
         $script:scanPs = [powershell]::Create()
-        [void]$script:scanPs.AddScript(${function:Find-ProgramExe}.ToString()).AddArgument(@($names))
+        [void]$script:scanPs.AddScript(${function:Find-ProgramExe}.ToString()).AddArgument(@($names | Where-Object { $siteNames -notcontains $_ }))     # the search runs apart and does not see $siteNames
         $script:scanAr = $script:scanPs.BeginInvoke()
     } catch {
         Write-Log "program file search did not start: $(Get-ErrText $_)"
@@ -2764,7 +2687,7 @@ function Read-BackScript([int]$n) {      # текст установщика п�
 # Правило в том виде, в каком его понимает сборка 5: всё лишнее она приняла бы за программы. Discord, Blizzard, Manus, Telegram и Microsoft Store она не знает,
 # поэтому к именам добавлены их папки: так через выход идут все файлы, а не один exe. В её меню эти папки видны строками.
 function Get-BackRules($apps) {
-    $apps
+    $apps | Where-Object { $_ -notin $SiteOnly }
     if ($apps -contains 'Codex') { $CodexHelpers | Where-Object { $_ -ne 'codex-windows-sandbox-service' } }      # это имя новее
     if ($apps -contains 'Codex' -and $apps -contains 'ChatGPT') { $SharedMasks }
     if ($apps -contains 'Chaty') { $ChatMask }
@@ -2796,7 +2719,7 @@ function Start-BackInstaller([string]$text) {      # ключей в этой п
         return $p.ExitCode
     } finally { Remove-Item -LiteralPath $BackDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
-function Get-AppText($apps) { return (@($apps | Where-Object { Test-AppHere $_ }) -replace '^Blizzard$', 'Blizzard (Battle.net и World of Warcraft)') -join ', ' }
+function Get-AppText($apps) { return (@($apps | Where-Object { (Test-AppHere $_) -and $_ -notin $SiteOnly }) -replace '^Blizzard$', 'Blizzard (Battle.net и World of Warcraft)') -join ', ' }
 function Invoke-RollbackBuild([int]$n) {
     $BackName = "сборка $n"
     Title "Вернуть прежнюю сборку ($BackName)"
@@ -2818,6 +2741,12 @@ function Invoke-RollbackBuild([int]$n) {
             Reset-WfpWeight
             [void](Close-Listed $names)
             Write-BackRule $selected
+        } elseif (@($selected | Where-Object { $_ -in $SiteOnly }).Count) {      # прежняя сборка искала бы имя сайта в путях файлов
+            Write-PfConfig @($selected | Where-Object { $_ -notin $SiteOnly })
+        }
+        $site = @($selected | Where-Object { $_ -in $SiteOnly })      # следующее обновление вернёт сайт в список
+        if ($site.Count -and (Test-Path -LiteralPath $OfferedFile)) {
+            [IO.File]::WriteAllLines($OfferedFile, [string[]]@(Get-OfferedApps | Where-Object { $_ -notin $site }), (New-Object Text.UTF8Encoding $false))
         }
         Info "дальше работает установщик: $BackName"
         $code = Start-BackInstaller $text
@@ -2867,7 +2796,7 @@ function Invoke-InstallAll([bool]$ask = $true) {
         Write-Host '  3/5 правило (список программ)...'
         Write-PfConfig $extra (Get-BlockPaths (Expand-AppRules $extra))
         try { Write-DirectRule $direct } catch { Bad "WorkDesk: правило прямого выхода не записано. $(Get-ErrText $_)" }
-        Remove-Item -LiteralPath $DefaultsFile -Force -ErrorAction SilentlyContinue      # файл старых сборок
+        Remove-Item -LiteralPath $DefaultsFile, (Join-Path $GuardDir 'store-services.json') -Force -ErrorAction SilentlyContinue      # файлы старых сборок
         Ok "В правиле программ: $($extra.Count)"
         [void](Restart-Pf)
         [void](Close-Listed $names)
@@ -2891,7 +2820,6 @@ function Invoke-InstallAll([bool]$ask = $true) {
     if (!(Read-YtFile).on) { Info 'YouTube через VPN выключен, оставляю так.' }
     Install-Tray
     Invoke-Check
-    Show-StoreTrouble
     Write-Host ''
     if ($safe) { Ok 'Готово. Можно открывать программы.' }
     else { Bad 'Установлено, но проверка не пройдена. Программы пока не открывайте: подождите минуту. Когда в меню будет «Работает», можно открывать.' }
@@ -2904,7 +2832,6 @@ function Invoke-UninstallAll {
     $k = @(Close-Listed (Get-RuleNames))
     if ($k.Count) { Info "закрыты программы из списка: $(($k | Sort-Object -Unique) -join ', ') - не открывайте их, пока не решите, как им выходить" }
     if (Remove-Sites) { Ok 'настройки сайтов из браузеров убраны' }      # до папки Стража: в ней память о ней
-    Restore-StoreServices
     if (Get-ScheduledTask -TaskName $GuardTask -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $GuardTask -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $GuardTask -Confirm:$false
     }
@@ -3866,40 +3793,33 @@ function Read-Choice([scriptblock]$changed) {      # нажатая клавиш
         if ([Console]::KeyAvailable) {
             $k = [Console]::ReadKey($true)
             if ($k.Key -eq 'Enter' -or $k.Key -eq 'Escape') { return '' }
-            if ($k.KeyChar -match '^[0-9+]$') { return "$($k.KeyChar)" }
+            if ($k.KeyChar -match '^[0-9]$') { return "$($k.KeyChar)" }
         }
         if (& $changed) { return 'redraw' }
         Start-Sleep -Milliseconds 100
     }
 }
-function Get-StoreAction {      # что показать в «Ещё»: вернуть, включить или ничего
-    try { if (Test-Path -LiteralPath $StoreFile) { return 'back' }; if ((Get-StoreTrouble).Off.Count) { return 'on' } } catch {}
-    return ''
-}
 function Invoke-MoreMenu {
     Title 'Ещё'
     $way = Get-RollbackWay
     $old = $OldName -and (Test-Path "$PrevDir\done.txt")
-    $svc = Get-StoreAction
     Write-Host '  1  Состояние и проверка'
     Write-Host '  2  Поставить заново'
     Write-Host '  3  Свой сервер (ссылка vless://)'
     if ($way -is [int]) { Write-Host "  4  Вернуть сборку $way" }
-    if ($svc) { Write-Host "  5  $(if ($svc -eq 'back') { 'Вернуть службы Windows как были' } else { 'Включить службы для Microsoft Store (Windows снова сможет обновляться)' })" }
+    if ($old) { Write-Host '  5  Вернуть версию до VPN Soft' }
     Write-Host '  6  Убрать наши настройки из Chrome и Edge'
     Write-Host '  7  Проверить обрыв (клиент выключится на минуту)'
     Write-Host '  8  Проверить запрет Windows (ничего не закрывает)'
     Write-Host '  9  Удалить всё'
     Write-Host '  0  Перезапустить значок'
-    if ($old) { Write-Host '  +  Вернуть версию до VPN Soft' }
     Write-Host '  Enter  назад'
     switch (Read-Choice { $false }) {
-        '1' { Invoke-Check; Show-StoreTrouble; Wait-Menu }
+        '1' { Invoke-Check; Wait-Menu }
         '2' { Invoke-InstallAll; Wait-Menu }
         '3' { Invoke-SetExit; Wait-Menu }
         '4' { if ($way -is [int]) { Invoke-RollbackBuild $way; Wait-Menu } }
-        '5' { if ($svc) { if ($svc -eq 'back') { Title 'Службы Windows'; Restore-StoreServices } else { Enable-StoreServices }; Wait-Menu } }
-        '+' { if ($old) { Invoke-Rollback; Wait-Menu } }
+        '5' { if ($old) { Invoke-Rollback; Wait-Menu } }
         '6' { Title 'Настройки браузеров'; if (Remove-Sites) { Ok 'Наши настройки убраны, сайты в браузере идут как весь компьютер. Вернёт их «Поставить заново».' }; Wait-Menu }
         '7' { Invoke-KillTest; Wait-Menu }
         '8' { Invoke-WfpTest; Wait-Menu }

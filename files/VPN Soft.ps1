@@ -3,6 +3,8 @@
 # Запрет Windows (WFP): программы из списка выходят в интернет, только пока ProxiFyre их ведёт, иначе они без связи.
 # Страж проверяет это каждые 0,5 с и выключает клиент, если выход не через ваш сервер. IPv6 программ из списка блокирует клиент.
 # Наоборот: программа прямого выхода ($DirectApp) идёт мимо VPN, через клиент vpnsoft-direct.exe (127.0.0.1:10819).
+# Сайты из списка: в Chrome, Edge и Яндекс Браузере - политика браузера, во всех остальных программах - правило имён Windows (NRPT)
+# и свой клиент vpnsoft-sites.exe (127.10.81.53 - имена, 127.10.81.1 - сами сайты). Остальные адреса компьютера они не трогают.
 # Адреса серверов и ключи в этом файле не хранятся: они в папке sg-client рядом и в настройках клиента на компьютере.
 # Запуск: «Запустить VPN Soft.cmd» на уровень выше этой папки.
 
@@ -30,7 +32,7 @@ $Port      = 10818
 $SgcProg   = 'C:\Program Files\SG-Client'
 $SgcData   = 'C:\ProgramData\SG-Client'
 $SgcTask   = 'SG-Client ChatGPT'
-$Num       = 13
+$Num       = 14
 $Build     = "сборка $Num"
 $PfSvc     = 'ProxiFyreService'
 $GuardDir  = 'C:\ProgramData\ChatGPT-Guard'
@@ -71,7 +73,8 @@ $AppGroups = @(
     ,@('RuTracker')      # только сайт
 )
 $DefaultApps = @($AppGroups | ForEach-Object { $_ })
-# Только сайт, программы нет. Имя не ищется в путях ($siteNames в $MatchCode, там его тоже вписать): папку могут звать так же.
+$BaseApps    = $DefaultApps      # записанные здесь; остальные приходят со страницы (Import-List)
+# Только сайт, программы нет. Имя не ищется в путях ($siteNames в $MatchCode): папку могут звать так же.
 $SiteOnly    = @('RuTracker')
 $CodexHelpers = @('codex-computer-use-swift','codex-windows-sandbox-server','codex-windows-sandbox-service')
 # Старые общие маски перекрывают оба приложения. Сохраняем их только при выборе обоих.
@@ -114,9 +117,27 @@ $DirectExe   = "$SgcProg\vpnsoft-direct.exe"      # тот же Xray под др
 $DirectCfg   = "$SgcData\direct-config.json"
 $DirectTask  = 'VPN Soft direct'
 $DirectProbe = 'vpnsoft-direct-test'
+# Сайты из списка в любой программе. Windows спрашивает имена только этих сайтов у $WebDns, ответ всегда $WebIp, а там клиент по имени
+# сайта ведёт соединение в основной клиент (выход). Списка сайтов в его настройках нет, поэтому новый сайт его не перезапускает.
+$WebId   = 'vpnsoft-sites'
+$WebExe  = "$SgcProg\$WebId.exe"
+$WebCfg  = "$SgcData\sites-config.json"
+$WebTask = 'VPN Soft sites'
+$WebDns  = '127.10.81.53'
+$WebIp   = '127.10.81.1'
+$WebNote = 'VPN Soft'      # по этой пометке узнаём свои правила имён
+# Только в браузере: здесь программам нужны другие порты (игры Blizzard, голос) или это нужно самой VPN Soft (обновление, проверка адреса).
+$WebOnly = @('battle.net', 'blizzard.com', 'worldofwarcraft.com', 'discord.media', 'livekit.cloud', 'github.com', 'githubusercontent.com', 'ipify.org', 'amazonaws.com')
+# Сайт, который добавил пользователь, лежит в правиле ProxiFyre с этой приставкой: такого имени файла в Windows не бывает
+$OwnMark = 'site:'
 # Новые программы: обновление добавляет их в уже существующий список один раз. Убрали в меню - больше не вернутся.
 $NewApps     = @('Discord', 'Blizzard', 'Manus', 'Chaty', 'Telegram', 'Microsoft Store', 'RuTracker')
 $OfferedFile = Join-Path $GuardDir 'offered-apps.txt'
+# Новое в списке приходит со страницы файлом list.json, сама программа при этом не меняется. Проверенная копия и выписка для Стража:
+$ListFile    = Join-Path $GuardDir 'list.json'
+$ListGuard   = Join-Path $GuardDir 'list-guard.txt'
+$ListNum     = 0
+$newList     = $null
 # Сайты по доменам: YouTube и сайты выбранных сервисов. Политика ProxySettings в Chrome, Edge и Яндекс
 # Браузере: сайты из списка идут в клиент (VPN), остальные - как раньше. Запасного пути нет: клиент не работает - сайт не
 # открывается. Свою запись узнаём по метке в начале; метка одна для всех сборок, чтобы они понимали записи друг друга.
@@ -194,7 +215,7 @@ if (Test-Path $ExitFile) {
 }
 $Forbidden = @('happ', 'happd', 'xray', 'sing-box', 'sg-client', 'sg-xray', 'proxifyre', 'proxifyreui', 'explorer',
                'svchost', 'system', 'lsass', 'csrss', 'winlogon', 'services', 'dwm', 'powershell', 'cmd', 'conhost',
-               'googledrivefs', $Probe, $OldProbe, $DirectId, $DirectProbe)
+               'googledrivefs', $Probe, $OldProbe, $DirectId, $DirectProbe, $WebId)
 $Browsers  = @('chrome', 'msedge', 'firefox', 'opera', 'browser', 'brave', 'vivaldi')
 
 # ---------------------------------------------------------------- журнал: что программа сделала и что случилось
@@ -294,7 +315,8 @@ function Get-StateText($a) {      # короткое состояние комп
     & $say 'сеть' { Get-NetAdapter -ErrorAction Stop | ForEach-Object { "$($_.Name) | $($_.InterfaceDescription) | $($_.Status)" }
         Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | ForEach-Object { "маршрут: $($_.InterfaceAlias) через $($_.NextHop), метрика $($_.RouteMetric)" }
         $p = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue; "прокси Windows: $([int]$p.ProxyEnable), сценарий: $([bool]$p.AutoConfigURL)" }
-    & $say 'процессы' { Get-Process sg-client, vpnsoft-direct, ProxiFyre, GoogleDriveFS, Happ, happd, chrome, msedge -ErrorAction SilentlyContinue | Group-Object Name | ForEach-Object { "$($_.Name) $($_.Count)" } }
+    & $say 'имена сайтов' { $r = @(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object { $_.Comment -eq $a.Note }); "правил: $($r.Count), имён: $(@($r | ForEach-Object { $_.Namespace }).Count)" }
+    & $say 'процессы' { Get-Process sg-client, vpnsoft-direct, vpnsoft-sites, ProxiFyre, GoogleDriveFS, Happ, happd, chrome, msedge -ErrorAction SilentlyContinue | Group-Object Name | ForEach-Object { "$($_.Name) $($_.Count)" } }
     & $say 'Защитник' { $m = Get-MpComputerStatus -ErrorAction Stop; "включён: $($m.AntivirusEnabled), постоянная защита: $($m.RealTimeProtectionEnabled)"
         Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { "$($_.Resources)" -match 'sg-client|xray|proxifyre|VPN Soft|ChatGPT-Guard|vpnsoft' } | Select-Object -Last 10 | ForEach-Object { "$($_.InitialDetectionTime) $($_.Resources -join '; ')" } }
 }
@@ -324,8 +346,8 @@ function Start-LogPack($facts) {      # в фоне: меню не ждёт
         if ($pack -and !$pack.Ar.IsCompleted) { return $pack }
         if ($pack) { $pack.Ps.Dispose() }
         Add-FileSecrets
-        $a = @{ To = (Join-Path $Root "Журналы\$env:COMPUTERNAME.zip"); Head = "$Build, стоит $(try { Get-InstalledBuild } catch { '?' }), выход $ExitName"; Secrets = @($secrets)
-            Facts = @($(if ($facts) { $facts.Keys | Sort-Object | ForEach-Object { "$_ = $($facts[$_])" } })); Svc = $PfSvc; Tasks = @($SgcTask, $GuardTask, $DirectTask); Apps = $apps
+        $a = @{ To = (Join-Path $Root "Журналы\$env:COMPUTERNAME.zip"); Head = "$Build, список $ListNum, стоит $(try { Get-InstalledBuild } catch { '?' }), выход $ExitName"; Secrets = @($secrets)
+            Facts = @($(if ($facts) { $facts.Keys | Sort-Object | ForEach-Object { "$_ = $($facts[$_])" } })); Svc = $PfSvc; Tasks = @($SgcTask, $GuardTask, $DirectTask, $WebTask); Note = $WebNote; Apps = $apps
             Files = @("$SgcProg\sg-client.exe", "$SgcData\config.json", "$GuardDir\guard.ps1", "$GuardDir\guard.alive", $OffFile, (Get-PfConfigPath), $TrayLnk)
             Policies = @(foreach ($r in $PolicyRoot, $PolicyUser) { foreach ($k in $YtKeys.Values) { "$r\$k" } })
             Logs = @("$LogFile*", "$GuardDir\guard.log*", "$TrayDir\*.log", "$TrayDir\tray-state.txt", (Join-Path (Split-Path (Get-PfConfigPath) -Parent) 'logs\*.txt'), "$env:TEMP\ProxiFyre_*.log") }
@@ -342,6 +364,16 @@ function Bad($t)   { Write-Host "  [!!] $t" -ForegroundColor Red }
 function Info($t)  { Write-Host "  [i]  $t" -ForegroundColor Yellow }
 function Title($t) { Write-Host ''; Write-Host "=== $t ===" -ForegroundColor Cyan }
 function Wait-Menu { Write-Host ''; [void](Read-Host 'Enter - вернуться в меню') }
+function Show-Page([string]$title, [string[]]$about) {      # новый экран: заголовок и пояснение
+    Clear-Host
+    Title $title
+    foreach ($x in $about) { Write-Host "  $x" -ForegroundColor Gray }
+    Write-Host ''
+}
+function Show-Item([string]$key, [string]$name, [string]$note = '', [string]$color = 'White') {      # строка меню: цифра, что это, пояснение серым
+    Write-Host ('  {0,2}  {1,-24}' -f $key, $name) -NoNewline -ForegroundColor $color
+    Write-Host "  $note" -ForegroundColor DarkGray
+}
 function Ask-Yes($q) { $a = (Read-Host "$q  (Enter = да, н = нет)").Trim().ToLower(); return ($a -eq '' -or $a -eq 'д' -or $a -eq 'да' -or $a -eq 'y') }
 
 # ---------------------------------------------------------------- ProxiFyre config
@@ -428,6 +460,32 @@ function Write-PfConfig($extra, $files = @()) {      # $files - файлы пр�
     [void]($json | ConvertFrom-Json -ErrorAction Stop)
     [IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding $false))
     Ok "правило ProxiFyre записано: $path"
+}
+function Edit-RuleNames($add, $drop) {      # только для сайтов: правило лишь помнит выбор, поэтому ProxiFyre не перезапускается и ничего не закрывается
+    $path = Get-PfConfigPath
+    $j = Get-Content -LiteralPath $path -Encoding UTF8 -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    $m = Find-ManagedProxy $j
+    if (!$m) { throw 'нет правила VPN Soft' }
+    $m.appNames = @(@(@($m.appNames) + @($add)) | Where-Object { $_ -and $_ -notin $drop } | Select-Object -Unique)
+    $json = $j | ConvertTo-Json -Depth 100 -ErrorAction Stop
+    [void]($json | ConvertFrom-Json -ErrorAction Stop)
+    [IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding $false))
+}
+function Test-SiteOnly($names) { return !@($names | Where-Object { $_ -notin $SiteOnly }).Count }
+function Set-Apps($apps, $added) {      # новый список программ: правило, запрет, сайты. $true - ProxiFyre работает
+    $old = @(Get-RuleNames)
+    if (!@(Expand-AppRules $apps | Where-Object { $_ -notin $old -and $_ -notin $SiteOnly }).Count) {      # прибавились только сайты
+        Edit-RuleNames @($added) @()
+        Save-OfferedApps $added
+        return [bool](Update-Sites)
+    }
+    $block = @(Get-BlockPaths (Expand-AppRules $apps))
+    Write-PfConfig $apps $block
+    Save-OfferedApps $added
+    $started = Restart-Pf
+    [void](Add-WfpBlocksFor $block)
+    [void](Update-Sites)
+    return [bool]$started
 }
 # Прямое правило в настройках ProxiFyre: 'on' - включено, 'off' - выключено в меню, 'none' - ещё не ставилось
 function Get-DirectState {
@@ -733,10 +791,10 @@ function Get-SiteState {      # сайты сервисов: none - нет вы�
     }
     return @{ State = $state; Apps = $apps }
 }
-function Update-Sites {      # приводит браузеры к списку программ и выключателю YouTube; $false - нигде не записано
+function Update-Browsers {      # приводит браузеры к списку программ и выключателю YouTube; $false - нигде не записано
     try {
         $mem = Read-YtFile; $apps = @(Get-SiteApps)
-        if (!$mem.on -and !$apps.Count) { return (Remove-Sites) }
+        if (!$mem.on -and !$apps.Count) { return (Remove-Browsers) }
         $policy = Get-YtPolicy $apps $mem.on; $voice = Get-VoicePolicy $apps
         $created = @($mem.created); $done = @(); $changed = $false; $foreign = @(); $noVoice = @(); $plan = @()
         foreach ($name in Get-SiteBrowsers) {
@@ -778,7 +836,7 @@ function Update-Sites {      # приводит браузеры к списку
         $wrote = @($plan | Where-Object { $_[1] -ne 'foreign' -and $_[2] -ne 'foreign' }).Count
         Write-YtFile $mem.on $created $(if ($wrote) { $voice })
         if ($changed -and $done.Count) {
-            $what = (@($apps) + $(if ($mem.on) { 'YouTube' })) -join ', '
+            $what = (@($apps | ForEach-Object { Get-Label $_ }) + $(if ($mem.on) { 'YouTube' })) -join ', '
             Ok "Сайты в браузере ($($done -join ', ')) идут через VPN: $what. Перезагрузка не нужна, открытые страницы обновите."
         }
         if ($foreign.Count) { Info "Сайты: в $($foreign -join ', ') уже стоит чужая настройка прокси. Её не трогаю, сайты там идут как раньше." }
@@ -786,7 +844,7 @@ function Update-Sites {      # приводит браузеры к списку
         return [bool]$done.Count
     } catch { Bad "Сайты: настройка браузера не записана. $(Get-ErrText $_)"; return $false }
 }
-function Remove-Sites {      # убирает только своё; выбор YouTube остаётся в памяти
+function Remove-Browsers {      # убирает только своё; выбор YouTube остаётся в памяти
     try {
         $mem = Read-YtFile
         foreach ($key in $YtKeys.Values) {      # только своя запись, даже если рядом появилась чужая
@@ -804,14 +862,179 @@ function Remove-Sites {      # убирает только своё; выбор 
         return $true
     } catch { Bad "Сайты: настройка браузера не убралась. $(Get-ErrText $_)"; return $false }
 }
-function Set-Youtube([bool]$on) {
-    if ($on) {
-        Info 'YouTube в Chrome и Edge пойдёт через VPN Soft. Happ для YouTube не нужен. Если VPN Soft не работает, YouTube не откроется.'
-        Info 'Браузер будет писать «Управляется вашей организацией» - это наша настройка. Расширения, которые сами меняют прокси (Bunny VPN и похожие), работать не будут.'
-    } else { Info 'YouTube пойдёт как весь компьютер. Сайты сервисов из списка останутся через VPN Soft.' }
-    if (-not (Ask-Yes '  Продолжить? Программы и браузер не закрываются')) { return }
+function Update-Sites { $a = Update-Browsers; $b = Update-Web; return [bool]($a -or $b) }      # всё сразу; $false - нигде не записано
+function Remove-Sites { $a = Remove-Browsers; $b = Remove-Web; return [bool]($a -and $b) }
+
+# ---- те же сайты в остальных программах
+$WebJson = '{"log":{"loglevel":"warning","access":"none","dnsLog":false},"policy":{"levels":{"0":{"connIdle":3600}}},
+    "dns":{"hosts":{"regexp:.":"__IP__"},"servers":[],"queryStrategy":"UseIPv4"},
+    "inbounds":[
+        {"tag":"names","listen":"__DNS__","port":53,"protocol":"dokodemo-door","settings":{"address":"__DNS__","port":53,"network":"tcp,udp"}},
+        {"tag":"tls","listen":"__IP__","port":443,"protocol":"dokodemo-door","settings":{"address":"__IP__","port":443,"network":"tcp"},"sniffing":{"enabled":true,"destOverride":["tls"]}},
+        {"tag":"http","listen":"__IP__","port":80,"protocol":"dokodemo-door","settings":{"address":"__IP__","port":80,"network":"tcp"},"sniffing":{"enabled":true,"destOverride":["http"]}}],
+    "outbounds":[
+        {"tag":"block","protocol":"blackhole"},
+        {"tag":"exit","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":__PORT__}]}},
+        {"tag":"answer","protocol":"dns","settings":{"nonIPQuery":"reject"}}],
+    "routing":{"domainStrategy":"AsIs","rules":[
+        {"type":"field","inboundTag":["names"],"outboundTag":"answer"},
+        {"type":"field","inboundTag":["tls","http"],"domain":["regexp:."],"outboundTag":"exit"}]}}'
+function Get-WebConfig { return $WebJson.Replace('__IP__', $WebIp).Replace('__DNS__', $WebDns).Replace('__PORT__', "$Port") }
+function Test-WebOnly([string]$d) { return [bool]@($WebOnly | Where-Object { $d -eq $_ -or $d -like "*.$_" -or $_ -like "*.$d" }).Count }
+# WSL, Docker и машина внутри Claude спрашивают имена у Windows, но $WebIp для них - они сами. Поэтому там, где они есть, сайты сервисов
+# с программами остаются в браузерах и в самих программах, а в любой программе идут YouTube и отдельные сайты.
+function Test-GuestSystem {
+    if (@(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue).Count) { return $true }
+    if (Get-Service 'com.docker.service' -ErrorAction SilentlyContinue) { return $true }
+    return [bool](Test-Path -Path "$env:APPDATA\Claude\vm_bundles\*", "$env:LOCALAPPDATA\Claude-Data\*\vm_bundles\*", "$env:LOCALAPPDATA\Packages\Claude_*\LocalCache\Roaming\Claude\vm_bundles\*" | Where-Object { $_ })
+}
+function Get-WebDomains {
+    $guest = Test-GuestSystem
+    $all = @(if ((Read-YtFile).on) { $YtDomains }; foreach ($a in Get-SiteApps) { if (!$guest -or $a -in $SiteOnly) { $SiteDomains[$a] } })
+    return @($all | Where-Object { $_ -and !(Test-WebOnly $_) } | Sort-Object -Unique)
+}
+function Get-WebNames($domains) { return @(foreach ($d in $domains) { $d; ".$d" }) }      # сам сайт и всё под ним
+function Get-WebRules { return @(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object { $_.Comment -eq $WebNote }) }
+function Test-WebPolicy { return [bool]@(Get-ChildItem 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig' -ErrorAction SilentlyContinue).Count }      # правила организации: при них Windows не смотрит на наши
+function Test-WebListener {
+    $l = @(Get-NetTCPConnection -State Listen -LocalAddress $WebIp -LocalPort 443 -ErrorAction SilentlyContinue)
+    return [bool]($l.Count -and (Get-Process -Id $l[0].OwningProcess -ErrorAction SilentlyContinue).ProcessName -eq $WebId)
+}
+function Test-WebAnswer([string]$name) {      # что ответит Windows любой программе
+    for ($i = 1; $i -le 2; $i++) {
+        try { if (@([Net.Dns]::GetHostAddresses($name) | ForEach-Object { "$_" }) -contains $WebIp) { return $true } } catch {}
+        if ($i -eq 1) { Start-Sleep -Seconds 1; Clear-DnsClientCache -ErrorAction SilentlyContinue }
+    }
+    return $false
+}
+function Stop-Web {
+    if (Get-ScheduledTask -TaskName $WebTask -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName $WebTask -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $WebTask -Confirm:$false
+    }
+    Get-Process $WebId -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+function Install-Web {      # клиент для остальных программ; $false - не запустился
+    try {
+        Remove-Item -LiteralPath $WebCfg -Force -ErrorAction SilentlyContinue      # пока файла нет, Страж в это не вмешивается
+        Stop-Web
+        Start-Sleep -Milliseconds 700
+        Copy-Item -LiteralPath "$SgcProg\sg-client.exe" $WebExe -Force -ErrorAction Stop
+        [IO.File]::WriteAllText($WebCfg, (Get-WebConfig), (New-Object Text.UTF8Encoding $false))
+        $act = New-ScheduledTaskAction -Execute $WebExe -Argument "run -c `"$WebCfg`"" -WorkingDirectory $SgcProg
+        $prn = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\NETWORKSERVICE' -LogonType ServiceAccount -RunLevel Limited
+        $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+            -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $WebTask -Action $act -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $prn -Settings $set `
+            -Description "Listed sites in any program: names on ${WebDns}:53, sites on ${WebIp}:443 -> socks 127.0.0.1:$Port" -Force -ErrorAction Stop | Out-Null
+        Start-ScheduledTask -TaskName $WebTask -ErrorAction Stop
+        $until = (Get-Date).AddSeconds(15)
+        while (!(Test-WebListener) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
+        if (!(Test-WebListener)) { throw 'клиент сайтов не запустился' }
+        return $true
+    } catch { Bad "Сайты в других программах: $(Get-ErrText $_)"; return $false }
+}
+function Set-WebNames($domains) {      # правила имён Windows. Сначала новые, потом убираются прежние: перерыва нет
+    $want = @(Get-WebNames $domains)
+    $old = @(Get-WebRules)
+    $have = @($old | ForEach-Object { $_.Namespace })
+    if ($have.Count -eq $want.Count -and !@($want | Where-Object { $_ -notin $have }).Count) { return }
+    for ($i = 0; $i -lt $want.Count; $i += 50) {      # больше 50 имён в одном правиле Windows не берёт
+        Add-DnsClientNrptRule -Namespace @($want[$i..([Math]::Min($i + 49, $want.Count - 1))]) -NameServers $WebDns -Comment $WebNote -ErrorAction Stop | Out-Null
+    }
+    foreach ($r in $old) { Remove-DnsClientNrptRule -Name $r.Name -Force -ErrorAction Stop }
+    Clear-DnsClientCache -ErrorAction SilentlyContinue
+}
+function Update-Web {      # приводит остальные программы к списку сайтов; $true - сайты в них идут через выход
+    try {
+        $list = @(Get-WebDomains)
+        if (!$list.Count) { [void](Remove-Web); return $false }
+        if (Test-WebPolicy) { [void](Remove-Web); Info 'Сайты: на компьютере есть правила имён от организации, поэтому сайты идут через VPN только в браузерах.'; return $false }
+        if ((!(Test-Path -LiteralPath $WebCfg) -or !(Test-WebListener)) -and !(Install-Web)) { [void](Remove-Web); return $false }
+        Set-WebNames $list
+        if (!(Test-WebAnswer $list[0])) { throw 'Windows не приняла правила имён' }
+        return $true
+    } catch {
+        Bad "Сайты в других программах идут как раньше: $(Get-ErrText $_)"
+        [void](Remove-Web)
+        return $false
+    }
+}
+function Remove-Web {      # сначала правила имён: без клиента эти сайты не открылись бы нигде
+    try {
+        $old = @(try { Get-WebRules } catch {})
+        foreach ($r in $old) { Remove-DnsClientNrptRule -Name $r.Name -Force -ErrorAction Stop }
+        if ($old.Count) { Clear-DnsClientCache -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $WebCfg -Force -ErrorAction SilentlyContinue
+        Stop-Web
+        Start-Sleep -Milliseconds 300
+        Remove-Item -LiteralPath $WebExe -Force -ErrorAction SilentlyContinue
+        return $true
+    } catch { Bad "Сайты: правила имён Windows не убрались. $(Get-ErrText $_)"; return $false }
+}
+function Get-WebState {      # on, off (сайтов нет), browser (правила организации), old (надо поставить заново)
+    try {
+        $want = @(Get-WebNames (Get-WebDomains))
+        if (!$want.Count) { return 'off' }
+        if (Test-WebPolicy) { return 'browser' }
+        $have = @(Get-WebRules | ForEach-Object { $_.Namespace })
+        if (@($want | Where-Object { $_ -notin $have }).Count -or !(Test-Path -LiteralPath $WebCfg)) { return 'old' }
+        return 'on'
+    } catch { return 'old' }
+}
+
+# ---- свои сайты: пользователь вписывает адрес, в правиле он хранится как site:адрес
+function Get-Label([string]$name) {
+    if (!$name.StartsWith($OwnMark)) { return $name }
+    $d = $name.Substring($OwnMark.Length)
+    try { return (New-Object Globalization.IdnMapping).GetUnicode($d) } catch { return $d }
+}
+function Get-SiteName([string]$s) {      # адрес сайта из того, что ввели или вставили; пусто - это не адрес
+    $s = ($s.Trim().Trim('"').ToLower() -replace '^[a-z][a-z0-9+.-]*://', '' -replace '[/?#:].*$', '').Trim('.') -replace '^(www\.|\*\.)', ''
+    if (!$s -or $s -match '[\\\s]' -or $s -match '\.(exe|lnk|bat|cmd|msi|local|lan|home|internal|localhost|arpa|test|invalid)$') { return '' }
+    try { $s = (New-Object Globalization.IdnMapping).GetAscii($s) } catch { return '' }
+    if ($s.Length -gt 200 -or $s -cnotmatch '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$') { return '' }
+    return $s
+}
+function Import-OwnSites($names) {      # свои сайты из правила - в таблицы программы
+    foreach ($n in @($names | Where-Object { "$_".StartsWith($OwnMark) -and !$SiteDomains.Contains("$_") })) {
+        $d = Get-SiteName $n.Substring($OwnMark.Length)
+        if (!$d) { continue }
+        $script:SiteOnly += $n; $script:PlainApps += $n
+        $SiteDomains[$n] = @($d)
+    }
+}
+function Find-SiteOwner([string]$d, $selected) {      # чей это сайт в списке: YouTube, имя сервиса (сначала включённого) или пусто
+    $has = { param($list) @($list | Where-Object { $d -eq $_ -or $d -like "*.$_" }).Count }
+    if (& $has $YtDomains) { return 'YouTube' }
+    $all = @($SiteDomains.Keys | Where-Object { & $has $SiteDomains[$_] })
+    return [string](@($all | Where-Object { $_ -in $selected }) + $all | Select-Object -First 1)
+}
+function Add-OwnSite([string]$d) {
+    $selected = Get-SelectedApps
+    $owner = Find-SiteOwner $d $selected
+    $label = Get-Label "$OwnMark$d"
+    if ($owner -eq 'YouTube' -and !(Read-YtFile).on) { Set-Youtube $true; return }
+    if ($owner -eq 'YouTube' -or ($owner -and $owner -in $selected)) { Ok "$label уже в списке$(if ((Get-Label $owner) -ne $label) { " («$(Get-Label $owner)»)" }), идёт через $ExitName. Добавлять не нужно."; Test-SiteAnswer $d; return }
+    if ($owner -and $owner -notin $SiteOnly) { Info "$label включается вместе с «$owner»: 2 Программы и сайты."; return }
+    $name = if ($owner) { $owner } else { "$OwnMark$d" }
+    Import-OwnSites @($name)
+    [void]$selected.Add($name)
+    if (!(Set-Apps $selected @($name))) { Bad "$label в списке, но настройки не записались. Поставьте VPN Soft заново (1, затем 1)."; return }
+    Ok "Добавлено: $label. Идёт через $ExitName $(if ((Test-WebOnly $d) -or (Get-WebState) -ne 'on') { 'в Chrome, Edge и Яндекс Браузере' } else { 'в любой программе' })."
+    Test-SiteAnswer $d
+}
+function Test-SiteAnswer([string]$d) {      # одна проба через выход: сайт может лежать сам, и тогда дело не в списке
+    if (Test-Off) { return }
+    $r = Invoke-Exe "$env:SystemRoot\System32\curl.exe" "-q -s -o NUL --max-time 12 --noproxy localhost --socks5-hostname 127.0.0.1:$Port https://$d/" 14000
+    if ($r.Code) { Info "Но сам сайт сейчас не отвечает: соединение через $ExitName есть, а страницу он не отдаёт. Попробуйте позже." }
+}
+
+function Set-Youtube([bool]$on) {      # без вопроса: ничего не закрывается, вернуть можно тем же номером
     try { $mem = Read-YtFile; Write-YtFile $on $mem.created $mem.rtc } catch { Bad "YouTube: выбор не записан. $(Get-ErrText $_)"; return }
-    if ((Update-Sites) -and !$on) { Ok 'YouTube через VPN выключен' }
+    $done = Update-Sites
+    if (!$on) { Ok 'YouTube выключен: открывается как весь компьютер.' }
+    elseif ($done) { Ok "YouTube включён: идёт через $ExitName. Пока VPN Soft не работает, YouTube не откроется. Открытые страницы обновите." }
 }
 
 # ---------------------------------------------------------------- клиент (sg-client.exe) и сервер выхода
@@ -1228,12 +1451,23 @@ function Find-ManagedProxy($config) {
     return $owned
 }
 $never = @('System', 'Idle', 'smss', 'csrss', 'wininit', 'winlogon', 'services', 'lsass', 'svchost', 'explorer', 'dwm',
-           'ProxiFyre', 'sg-client', 'vpnsoft-direct', 'Happ', 'happd', 'xray', 'sing-box', 'GoogleDriveFS')
+           'ProxiFyre', 'sg-client', 'vpnsoft-direct', 'vpnsoft-sites', 'Happ', 'happd', 'xray', 'sing-box', 'GoogleDriveFS')
 $siteNames = @('telegram', 'rutracker')
+# more names like that and usual install places come with the list from the page: a line with a backslash is a place in the user profile
+$listData = @{ File = 'C:\ProgramData\ChatGPT-Guard\list-guard.txt'; Skip = $siteNames; Known = @() }
+function Update-ListData {
+    try {
+        if (-not [IO.File]::Exists($listData.File)) { return }
+        $x = @([IO.File]::ReadAllLines($listData.File) | Where-Object { $_ })
+        $listData.Skip = @($siteNames) + @($x | Where-Object { $_.IndexOf('\') -lt 0 })
+        $listData.Known = @($x | Where-Object { $_.IndexOf('\') -ge 0 })
+    } catch {}
+}
+Update-ListData
 function Test-Match([string]$path, $names) {
     $path = $path -replace 'manus(?=[ck]rip|k)', ''      # Manuskript and "manuscript" are not Manus
     # the bare name telegram is skipped: Downloads\Telegram Desktop holds files of other programs, the masks do the job
-    foreach ($x in $names) { if ($x -and $siteNames -notcontains $x -and $path.IndexOf($x, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }
+    foreach ($x in $names) { if ($x -and $listData.Skip -notcontains $x -and $path.IndexOf($x, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }
     return $false
 }
 # does the ProxiFyre rule itself know this file: a name without a backslash is the whole exe name, with a backslash - a part of the path
@@ -1365,10 +1599,12 @@ function Test-Blockable([string]$path, $names) {
 #  - every exe on disk in a folder named like a listed program (installed, maybe never started) in the usual install
 #    places: Program Files, WindowsApps, ProgramData, and AppData\Local, AppData\Roaming, npm, .local, .cache of every user;
 #  - dot folders of a profile named like a listed program (.claude, .codex, .kimi-...) and openai.exe of every Python.
-# Self-contained: the guard runs it in a background runspace. Outputs full paths; unreadable folders are skipped.
+# Self-contained: the guard runs it in a background runspace, so it gets everything as arguments (Get-ScanArgs).
+# Outputs full paths; unreadable folders are skipped.
+function Get-ScanArgs($names) { return @(@($names | Where-Object { $listData.Skip -notcontains $_ -and -not "$_".StartsWith('site:') }), @($listData.Known)) }      # site: = a site added by the user
 function Find-ProgramExe {
-    param($names)
-    $hit = { param([string]$s) $s = $s -replace 'manus(?=[ck]rip|k)', ''; foreach ($x in $names) { if ($x -and $siteNames -notcontains $x -and $s.IndexOf([string]$x, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }; return $false }
+    param($names, $more)
+    $hit = { param([string]$s) $s = $s -replace 'manus(?=[ck]rip|k)', ''; foreach ($x in $names) { if ($x -and $s.IndexOf([string]$x, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }; return $false }
     $profiles = @()
     try {
         $profiles = @(Get-ChildItem 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -ErrorAction Stop |
@@ -1384,7 +1620,7 @@ function Find-ProgramExe {
                'AppData\Local\Programs\Gemini\Gemini.exe', 'AppData\Local\Programs\ChatGPT\ChatGPT.exe',
                'AppData\Local\Programs\Codex\Codex.exe', 'AppData\Local\Discord\Update.exe',
                'AppData\Roaming\Telegram Desktop\Telegram.exe', 'AppData\Roaming\Telegram Desktop\Updater.exe',
-               'AppData\Roaming\npm\node_modules\@openai\codex\vendor\x86_64-pc-windows-msvc\codex\codex.exe')
+               'AppData\Roaming\npm\node_modules\@openai\codex\vendor\x86_64-pc-windows-msvc\codex\codex.exe') + @($more | Where-Object { $_ })
     foreach ($p in $profiles) { foreach ($k in $known) { [void]$out.Add((Join-Path $p $k)) } }
     $pf = $env:ProgramFiles
     if ($pf) { foreach ($k in @('Antigravity\Antigravity.exe', 'Claude\Claude.exe')) { [void]$out.Add((Join-Path $pf $k)) } }
@@ -1478,6 +1714,9 @@ $port    = __PORT__
 $directCfg  = '__DIRECTCFG__'
 $directTask = '__DIRECTTASK__'
 $directPort = __DIRECTPORT__
+$webCfg  = '__WEBCFG__'
+$webTask = '__WEBTASK__'
+$webDns  = '__WEBDNS__'
 $fallback = @()
 
 function Write-Log([string]$t) {
@@ -1514,6 +1753,7 @@ function Start-Again($s) {
     Write-Log "ProxiFyre was down - started by the guard (try $($script:upTries), sc.exe code $LASTEXITCODE)"
 }
 function Get-Names {
+    Update-ListData
     try {
         $j = Get-Content $cfg -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
         $n = @((Find-ManagedProxy $j).appNames | Where-Object { $_ -and $_.Length -ge 4 })
@@ -1662,6 +1902,49 @@ function Update-Direct($gw) {
             Write-Log 'direct client (WorkDesk): port was closed - started again'
         }
     } catch { Write-Log "direct client (WorkDesk) failed: $(Get-ErrText $_)" }
+}
+# ---- listed sites in any program: Windows asks their names at $webDns, the client there also carries the sites themselves.
+# Every 5 s the guard asks it a name, without waiting in the loop. No answer in 2 s twice in a row - the client hangs or is
+# gone: restart only this client (then not more often than every 20 s, 40 s ... 2 minutes).
+$script:webUdp = $null
+$script:webAt = [datetime]::MinValue
+$script:webDown = 0
+$script:webTries = 0
+$script:webNext = [datetime]::MinValue
+$webAsk = [byte[]](@(7,7,1,0,0,1,0,0,0,0,0,0,7) + [Text.Encoding]::ASCII.GetBytes('vpnsoft') + @(5) + [Text.Encoding]::ASCII.GetBytes('check') + @(0,0,1,0,1))
+function Update-Web {
+    if (-not [IO.File]::Exists($webCfg)) {
+        if ($script:webUdp) { $script:webUdp.Close(); $script:webUdp = $null }
+        $script:webDown = 0; return
+    }
+    $now = Get-Date
+    if ($script:webUdp) {
+        $ok = $false
+        try { $ok = $script:webUdp.Available -ge 12 } catch {}
+        if (-not $ok -and ($now - $script:webAt).TotalSeconds -lt 2) { return }
+        $script:webUdp.Close(); $script:webUdp = $null
+        if ($ok) { $script:webDown = 0; if (($now - $script:webNext).TotalSeconds -gt 300) { $script:webTries = 0 }; return }
+        $script:webDown++
+        if ($script:webDown -lt 2 -or $now -lt $script:webNext) { return }
+        $script:webDown = 0
+        $script:webTries++
+        $script:webNext = $now.AddSeconds([Math]::Min(20 * $script:webTries, 120))
+        try {
+            Stop-ScheduledTask -TaskName $webTask -ErrorAction SilentlyContinue
+            Get-Process vpnsoft-sites -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 300
+            Start-ScheduledTask -TaskName $webTask -ErrorAction Stop
+            Write-Log "sites client did not answer - started again (try $($script:webTries))"
+        } catch { Write-Log "sites client did not start: $(Get-ErrText $_)" }
+        return
+    }
+    if (($now - $script:webAt).TotalSeconds -lt 5) { return }
+    $script:webAt = $now
+    try {
+        $script:webUdp = New-Object Net.Sockets.UdpClient
+        $script:webUdp.Connect($webDns, 53)
+        [void]$script:webUdp.Send($webAsk, $webAsk.Length)
+    } catch { if (-not $script:webUdp) { $script:webDown = 0 } }
 }
 function Update-ServerRoute {
     if (((Get-Date) - $script:routeAt).TotalSeconds -lt 10) { return }
@@ -1836,7 +2119,8 @@ function Update-Prefetch($names) {
     $script:scanAt = Get-Date
     try {
         $script:scanPs = [powershell]::Create()
-        [void]$script:scanPs.AddScript(${function:Find-ProgramExe}.ToString()).AddArgument(@($names | Where-Object { $siteNames -notcontains $_ }))     # the search runs apart and does not see $siteNames
+        $scan = Get-ScanArgs $names
+        [void]$script:scanPs.AddScript(${function:Find-ProgramExe}.ToString()).AddArgument($scan[0]).AddArgument($scan[1])
         $script:scanAr = $script:scanPs.BeginInvoke()
     } catch {
         Write-Log "program file search did not start: $(Get-ErrText $_)"
@@ -1861,6 +2145,7 @@ while ($true) {
     Read-PfLog
     if ($tick % 4 -eq 0) { Test-NetChange }
     Update-ServerRoute
+    Update-Web
     if ($tick % 4 -eq 1) { Update-Prefetch (Get-Names) }     # also while ProxiFyre is down
     $s = Get-Service $svcName -ErrorAction SilentlyContinue
     if (-not $s -or $s.Status -ne 'Running') {
@@ -1936,7 +2221,7 @@ while ($true) {
 }
 '@
 function Get-GuardText {   # текст guard.ps1 этой версии: его пишет установка и с ним меню сравнивает установленного Стража
-    "# build $Num`n" + $MatchCode + "`n`$wfpCs = @'`n" + $WfpCode + "`n'@`n" + $GuardCode.Replace('__CFG__', (Get-PfConfigPath)).Replace('__EXITIP__', $ExitIp).Replace('__SGTASK__', $SgcTask).Replace('__SGCFG__', "$SgcData\config.json").Replace('__PORT__', "$Port").Replace('__DIRECTCFG__', $DirectCfg).Replace('__DIRECTTASK__', $DirectTask).Replace('__DIRECTPORT__', "$DirectPort")
+    "# build $Num`n" + $MatchCode + "`n`$wfpCs = @'`n" + $WfpCode + "`n'@`n" + $GuardCode.Replace('__CFG__', (Get-PfConfigPath)).Replace('__EXITIP__', $ExitIp).Replace('__SGTASK__', $SgcTask).Replace('__SGCFG__', "$SgcData\config.json").Replace('__PORT__', "$Port").Replace('__DIRECTCFG__', $DirectCfg).Replace('__DIRECTTASK__', $DirectTask).Replace('__DIRECTPORT__', "$DirectPort").Replace('__WEBCFG__', $WebCfg).Replace('__WEBTASK__', $WebTask).Replace('__WEBDNS__', $WebDns)
 }
 function Install-Guard {
     if (Get-ScheduledTask -TaskName $GuardTask -ErrorAction SilentlyContinue) {
@@ -2186,7 +2471,7 @@ function Get-AppRows($selected) {
     foreach ($group in $groups) {
         $included = @($group | Where-Object { $_ -in $selected })
         [pscustomobject]@{
-            Label = $group -join ' + '
+            Label = @($group | ForEach-Object { Get-Label $_ }) -join ' + '
             Members = $group
             Included = $included
             Active = $included.Count -eq $group.Count
@@ -2203,7 +2488,7 @@ function Show-ConfiguredApps($pf, $sg, $gd) {
     elseif (!$exitOk) { $issues += 'проверка выхода' }
     if (!$gd -or $gd.State -ne 'Running') { $issues += 'Страж' }
     $summary = if ($selected.Count) {
-        @(Get-AppRows $selected | Where-Object { $_.Included.Count } | ForEach-Object { $_.Included -join ' + ' }) -join ', '
+        @(Get-AppRows $selected | Where-Object { $_.Included.Count } | ForEach-Object { @($_.Included | ForEach-Object { Get-Label $_ }) -join ' + ' }) -join ', '
     } else { 'нет программ' }
     if ($issues.Count) { Write-Host "  Сбой ($($issues -join ', ')). В списке: $summary" -ForegroundColor Red }
     else { Write-Host "  В списке: $summary" -ForegroundColor Cyan }
@@ -2255,19 +2540,25 @@ function Get-StatusRow([string]$what, $s) {
         }
         'youtube' {
             if ($s.Youtube -eq 'foreign') { return @('YouTube', 'Yellow', 'КАК ВСЕ', 'в браузере стоит чужая настройка прокси, её не трогаю') }
-            if ($s.Youtube -ne 'on') { return @('YouTube', 'Gray', 'КАК ВСЕ', 'выключен в «Программах»') }
+            if ($s.Youtube -ne 'on') { return @('YouTube', 'Gray', 'КАК ВСЕ', 'выключен в «Программах и сайтах»') }
             if (!$s.Client) { return @('YouTube', 'Yellow', 'НЕ ОТКРОЕТСЯ', 'клиент не работает') }
-            return @('YouTube', 'Green', 'ВКЛЮЧЁН', "сайты YouTube в браузере идут через $ExitName")
+            return @('YouTube', 'Green', 'ВКЛЮЧЁН', "сайты YouTube идут через $ExitName")
         }
         'sites' {
-            $list = @($s.Sites.Apps) -join ', '
+            $list = @($s.Sites.Apps | ForEach-Object { Get-Label $_ }) -join ', '
             if ($s.Sites.State -eq 'on') {
                 if (!$s.Client) { return @('Сайты сервисов', 'Yellow', 'НЕ ОТКРОЮТСЯ', 'клиент не работает') }
-                return @('Сайты сервисов', 'Green', 'ВКЛЮЧЕНЫ', "в браузере идут через ${ExitName}: $list")
+                return @('Сайты сервисов', 'Green', 'ВКЛЮЧЕНЫ', "идут через ${ExitName}: $list")
             }
             if ($s.Sites.State -eq 'foreign') { return @('Сайты сервисов', 'Yellow', 'НЕ ВСЕ', 'в браузере стоит чужая настройка, её не трогаю') }
             if ($s.Sites.State -eq 'old') { return @('Сайты сервисов', 'Yellow', 'КАК ВСЕ', 'настройка браузера не записана или устарела') }
             return @('Сайты сервисов', 'Gray', 'НЕТ', 'в списке нет сервисов с сайтами')
+        }
+        'web' {
+            if ($s.Web -eq 'browser') { return @('Сайты вне браузера', 'Gray', 'КАК ВСЕ', 'на компьютере есть правила имён от организации') }
+            if ($s.Web -ne 'on') { return @('Сайты вне браузера', 'Yellow', 'КАК ВСЕ', 'правила имён не записаны или устарели') }
+            if (!$s.WebClient) { return @('Сайты вне браузера', 'Red', 'НЕТ СВЯЗИ', 'не работает клиент сайтов, Страж его перезапускает') }
+            return @('Сайты вне браузера', 'Green', 'ВКЛЮЧЕНЫ', "в любой программе идут через $ExitName")
         }
         'version' {
             if ($s.Version -eq 'same') { return @('Версия', 'Green', 'ЭТА ЖЕ', "установлена $($s.VersionAt)") }
@@ -2278,7 +2569,7 @@ function Get-StatusRow([string]$what, $s) {
 function Get-StatusVerdict($s) {
     if (!$s.Pf -and !$s.Guard -and !$s.ClientTask) { return @('Red', 'НЕ УСТАНОВЛЕНА на этом компьютере.') }
     if ($s.Off) { return @('Gray', 'ВЫКЛЮЧЕНА. Программы и сайты из списка без интернета.') }
-    $keys = @('pf', 'client', 'guard', 'wfp', 'exit') + $(if ($s.Direct -eq 'on') { 'direct' })
+    $keys = @('pf', 'client', 'guard', 'wfp', 'exit') + $(if ($s.Direct -eq 'on') { 'direct' }) + $(if ($s.WebOn) { 'web' })
     $rows = foreach ($k in $keys | Where-Object { $_ }) { ,(Get-StatusRow $k $s) }
     $bad = @($rows | Where-Object { $_[1] -eq 'Red' } | ForEach-Object { $_[0] })
     if ($bad.Count) { return @('Red', "НЕ РАБОТАЕТ. Смотрите красное: $($bad -join ', ').") }
@@ -2288,7 +2579,7 @@ function Get-StatusVerdict($s) {
 }
 function Show-StatusRow([string]$what, $s) {
     $name, $color, $word, $note = Get-StatusRow $what $s
-    Write-Host ('   {0,-16}' -f $name) -NoNewline
+    Write-Host ('   {0,-19}' -f $name) -NoNewline
     Write-Host ('{0,-15}' -f $word) -NoNewline -ForegroundColor $color
     Write-Host " $note"
 }
@@ -2300,6 +2591,7 @@ function Get-Facts {      # всё, что видно сразу; выход п�
         Pf = $(if ($pf) { "$($pf.Status)" } else { '' }); Client = (Test-ClientListener); ClientTask = (& $task $SgcTask); Guard = (& $task $GuardTask)
         WfpOk = $w.Ok; WfpErr = $w.Err; WfpFiles = $w.Files; WfpPermit = $w.Permit; Exit = 'Error'; ExitText = ''; Off = (Test-Off)
         Direct = $(try { Get-DirectState } catch { 'none' }); DirectClient = (Test-DirectListener)
+        WebOn = (Test-Path -LiteralPath $WebCfg); WebClient = (Test-WebListener); Web = 'on'      # правила имён проверяет подробное состояние
     }
 }
 function Show-Status($sample=$null) {
@@ -2308,7 +2600,8 @@ function Show-Status($sample=$null) {
     $sg = $s.Client
     $s.Tray = [bool](@(Get-TrayProcess) + @(Get-TrayProcess $OldTrayDir) | Where-Object { $_ })
     $s.Youtube = $(try { Get-YtState } catch { 'off' }); $s.Sites = $(try { Get-SiteState } catch { @{ State = 'old'; Apps = @() } })
-    foreach ($k in @('pf', 'client', 'guard', 'wfp') + $(if (Test-DirectHere) { 'direct' }) + @('sites', 'youtube', 'tray')) { if ($k) { Show-StatusRow $k $s } }
+    $s.Web = Get-WebState
+    foreach ($k in @('pf', 'client', 'guard', 'wfp') + $(if (Test-DirectHere) { 'direct' }) + @('sites', 'youtube') + $(if ($s.Web -ne 'off') { 'web' }) + 'tray') { if ($k) { Show-StatusRow $k $s } }
     $file = Get-Item -LiteralPath "$GuardDir\guard.ps1" -ErrorAction SilentlyContinue
     if ($file) {
         $s.VersionAt = $file.LastWriteTime.ToString('dd.MM.yyyy HH:mm')
@@ -2317,7 +2610,7 @@ function Show-Status($sample=$null) {
         Show-StatusRow 'version' $s
     }
     if ($sg) {
-        if (!$sample) { Write-Host '   Выход            проверяю, до минуты...' -NoNewline -ForegroundColor DarkGray; $sample = Get-ClientSample; Write-Host ("`r" + (' ' * 50) + "`r") -NoNewline }
+        if (!$sample) { Write-Host '   Выход               проверяю, до минуты...' -NoNewline -ForegroundColor DarkGray; $sample = Get-ClientSample; Write-Host ("`r" + (' ' * 55) + "`r") -NoNewline }
         $s.Exit = $sample.State; $s.ExitText = $sample.Detail
     }
     Show-StatusRow 'exit' $s
@@ -2403,8 +2696,29 @@ function Get-NameFromInput([string]$s) {
     if ($s -match '\\') { $s = Split-Path $s -Leaf }
     return ($s -replace '\.exe$', '')
 }
-function Invoke-AddApp([string[]]$preset) {
-    Title 'Добавить программу'
+function Invoke-AddSite {      # «3 Добавить, 1»: по одному, пока не нажмут просто Enter
+    Show-Page 'Добавить сайт' @("Сайт пойдёт через $ExitName в любой программе вместе со всеми своими страницами. Ничего не закроется.", '',
+        'Скопируйте адрес в браузере, вставьте сюда правой кнопкой мыши и нажмите Enter.', 'Например: https://example.com/')
+    while ($true) {
+        $a = (Read-Host '  Адрес сайта (просто Enter - назад)').Trim()
+        if (!$a) { return }
+        $d = Get-SiteName $a
+        if ($d) { Add-OwnSite $d } else { Bad "«$a» не похоже на адрес сайта. Нужно так: https://example.com/" }
+        Write-Host ''
+    }
+}
+function Invoke-AddMenu {
+    Show-Page 'Добавить' @()
+    Show-Item '1' 'Сайт' 'по адресу, сразу, ничего не закроется'
+    Show-Item '2' 'Программу' 'программы из списка закроются'
+    Write-Host '  Enter  назад' -ForegroundColor DarkGray
+    switch (Read-Choice { $false }) {
+        '1' { Invoke-AddSite }
+        '2' { Invoke-AddApp; Wait-Menu }
+    }
+}
+function Invoke-AddApp([string[]]$preset) {      # $preset - включить программу из списка, без него - выбрать новую
+    if ($preset) { Title "Включить: $($preset -join ' + ')" }
     $extra = Get-SelectedApps
     if ($null -eq $extra) { Bad 'сначала установите VPN Soft'; return }
     $inList = { param($n) [bool]($extra | Where-Object { $_.ToLower() -eq "$n".ToLower() }) }
@@ -2418,73 +2732,81 @@ function Invoke-AddApp([string[]]$preset) {
         $list = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $skip -notcontains $_.Name.ToLower() } |
             Sort-Object Name -Unique | Select-Object Name, MainWindowTitle, Path)
 
-        Write-Host '  Открытые программы (другую программу сначала откройте, если её тут нет):'
+        Show-Page 'Добавить программу' @("Вся программа пойдёт в интернет только через $ExitName.", 'Нужной нет ниже? Откройте её и зайдите сюда снова.')
         for ($i = 0; $i -lt $list.Count; $i++) {
-            $t = $list[$i].MainWindowTitle; if ($t.Length -gt 50) { $t = $t.Substring(0, 50) + '...' }
-            Write-Host ('   {0,2} - {1,-24} {2}' -f ($i + 1), $list[$i].Name, $t)
+            $x = $list[$i].MainWindowTitle; if ($x.Length -gt 50) { $x = $x.Substring(0, 50) + '...' }
+            Show-Item "$($i + 1)" $list[$i].Name $x
         }
-        $a = (Read-Host '  Номер из списка, или имя программы (как в Диспетчере задач), или Enter - отмена').Trim()
+        Write-Host ''
+        $a = (Read-Host '  Номер или имя программы (просто Enter - назад)').Trim()
         if (-not $a) { return }
+        $d = if ($a -notmatch '^[A-Za-z]:\\' -and $a -notin @($list | ForEach-Object { $_.Name })) { Get-SiteName $a }
+        if ($d) { Add-OwnSite $d; return }      # вставили адрес сайта
         if ($a -match '^\d+$') {
             $index = 0
-            if (![int]::TryParse($a, [ref]$index) -or $index -lt 1 -or $index -gt $list.Count) { return }
+            if (![int]::TryParse($a, [ref]$index) -or $index -lt 1 -or $index -gt $list.Count) { Bad "номера $a в списке нет"; return }
             $names = @($list[$index - 1].Name)
         } else {
             $name = Get-NameFromInput $a
-            if ($name -in $DefaultApps) { Info 'Выберите соответствующий номер в списке программ.'; return }
+            if ($name -in $DefaultApps) { Info "«$name» уже есть в списке. Включите её там: 2 Программы и сайты."; return }
             if ($name -in ($CodexHelpers + $SharedMasks + $AllMasks + $Probe + $OldProbe)) { Info 'Служебное имя'; return }
             $names = @($name)
         }
     }
-    if ($names.Count -eq 1) {
+    if ($names.Count -eq 1 -and !(Test-SiteOnly $names)) {
         $name = $names[0]
-        if ($name -like "*$DirectApp*") { Info 'WorkDesk выходит напрямую, в этот список его добавлять не нужно. Включить или выключить прямой выход можно в «Программах».'; return }
-        if ($name.Length -lt 4) { Bad "имя «$name» слишком короткое: под него попадут посторонние программы"; return }
+        if ($name -like "*$DirectApp*") { Info 'WorkDesk выходит напрямую, мимо VPN. Это меняется в «2 Программы и сайты».'; return }
+        if ($name.Length -lt 4) { Bad "имя «$name» слишком короткое: под него попадут чужие программы"; return }
         if ($Forbidden -contains $name.ToLower()) { Bad "«$name» добавлять нельзя"; return }
         if (& $inList $name) { Info "«$name» уже в списке"; return }
         $match = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0 } |
             ForEach-Object { $_.ExecutablePath } | Sort-Object -Unique)
         if ($match.Count) {
-            Info "под имя «$name» сейчас попадают следующие процессы"
+            Info "через $ExitName пойдут файлы, в пути которых есть «$name»:"
             $match | Select-Object -First 12 | ForEach-Object { Write-Host "        $_" }
             if ($match.Count -gt 12) { Write-Host "        ... и ещё $($match.Count - 12)" }
-        } elseif ($DefaultApps -contains $name) { Info "«$name» сейчас не запущена - для добавления запуск не нужен" }
-        else { Info "сейчас под имя «$name» не попадает ни одна запущенная программа - проверьте написание" }
+        } elseif ($DefaultApps -contains $name) { Info "«$name» сейчас не запущена, это не мешает" }
+        else { Info "программы с именем «$name» сейчас не видно: проверьте, что имя написано верно" }
         if ($Browsers | Where-Object { $name.ToLower() -like "*$_*" }) {
-            Info "«$name» похож на браузер. Правило затронет весь браузер."
+            Info "«$name» похож на браузер: через $ExitName пойдут все сайты в нём. Для одного сайта вернитесь и выберите «Сайт»."
             if (-not (Ask-Yes '  Всё равно добавить?')) { return }
         }
     }
     $what = $names -join ', '
-    Info 'ProxiFyre перезапустится. Программы из списка закроются, затем откройте их вручную.'
-    if (-not (Ask-Yes "  Добавить: $what?")) { return }
+    $site = Test-SiteOnly $names
+    if (!$site) {
+        Info 'Программы из списка закроются: сохраните в них работу.'
+        if (-not (Ask-Yes "  Включить ${what}?")) { return }
+    }
     foreach ($n in $names) { [void]$extra.Add($n) }
-    $block = @(Get-BlockPaths (Expand-AppRules $extra))
-    Write-PfConfig $extra $block
-    Save-OfferedApps $names
-    $started = Restart-Pf
-    Add-WfpBlocksFor $block
-    [void](Update-Sites)
-    if ($started) { Ok "Добавлено: $what. Откройте программы заново." }
+    if (Set-Apps $extra $names) { Ok "Включено: $what.$(if (!$site) { ' Можно открывать программы.' })" }
 }
 function Invoke-RemoveApp([string[]]$members) {
     $extra = Get-SelectedApps
     if ($null -eq $extra -or @($members | Where-Object { $_ -notin $extra }).Count) { return }
-    $label = $members -join ' + '
-    Info 'После удаления возможен выход через Happ или напрямую.'
-    if (-not (Ask-Yes "  Убрать «$label»? ProxiFyre перезапустится, остальные программы из списка закроются.")) { return }
+    $label = @($members | ForEach-Object { Get-Label $_ }) -join ' + '
+    if (Test-SiteOnly $members) {
+        Edit-RuleNames @() $members
+        Save-OfferedApps $members
+        if (Update-Sites) { Ok "Выключено: $label. Сайт открывается как весь компьютер.$(if (@($members | Where-Object { $_.StartsWith($OwnMark) }).Count) { ' Вернуть: 3 Добавить.' })" }
+        return
+    }
+    Title "Выключить: $label"
+    Info "$label пойдёт в интернет как весь компьютер, не через $ExitName."
+    Info 'Программы из списка закроются: сохраните в них работу.'
+    if (-not (Ask-Yes "  Выключить ${label}?")) { return }
     $remaining = @($extra | Where-Object { $_ -notin $members })
     Write-PfConfig $remaining (Get-BlockPaths (Expand-AppRules $remaining))
     Save-OfferedApps $members
     $started = Restart-Pf
     [void](Update-Sites)
-    if ($started) { Ok "Из списка удалено: $label. Перезапустите приложения." }
+    if ($started) { Ok "Выключено: $label. Можно открывать программы." }
 }
 
 function Set-DirectApp([bool]$on) {
     if ($on) { Info 'WorkDesk и всё, что он запускает, пойдёт в интернет напрямую: сайты увидят настоящий адрес компьютера.' }
     else { Info 'WorkDesk пойдёт в интернет как весь компьютер: через Happ, если он включён.' }
-    if (-not (Ask-Yes '  Продолжить? ProxiFyre перезапустится, программы из списка закроются')) { return }
+    if (-not (Ask-Yes '  Продолжить? Программы из списка закроются')) { return }
     if ($on -and !(Install-Direct)) { return }
     Write-DirectRule $(if ($on) { 'on' } else { 'off' })
     $started = Restart-Pf
@@ -2527,7 +2849,7 @@ function Save-Previous {
         [IO.File]::WriteAllText((Join-Path $new 'done.txt'), (Get-Date -Format s))
         if (Test-Path $PrevDir) { Remove-Item $PrevDir -Recurse -Force -ErrorAction Stop }
         Move-Item -LiteralPath $new $PrevDir -ErrorAction Stop
-        Ok 'прежняя версия сохранена: вернуть её можно в «Ещё»'
+        Ok 'прежняя версия сохранена: вернуть её можно: 1 Установка и удаление, 5 Настройки'
         return $true
     } catch {
         Bad "не удалось сохранить прежнюю версию: $(Get-ErrText $_)"
@@ -2608,7 +2930,7 @@ function Invoke-Rollback {
         else { Bad 'прежняя версия на месте, но связь не подтвердилась. Подождите минуту и посмотрите на значок; копия цела, откат можно повторить.' }
     } catch {
         Bad "откат остановился: $(Get-ErrText $_)"
-        Bad 'Копия цела. Запустите откат ещё раз или поставьте VPN Soft заново (4, затем 2). До этого у программ из списка нет связи.'
+        Bad 'Копия цела. Запустите откат ещё раз или поставьте VPN Soft заново (1, затем 1). До этого у программ из списка нет связи.'
     }
 }
 
@@ -2691,7 +3013,7 @@ function Get-BackRules($apps) {
     if ($apps -contains 'Codex') { $CodexHelpers | Where-Object { $_ -ne 'codex-windows-sandbox-service' } }      # это имя новее
     if ($apps -contains 'Codex' -and $apps -contains 'ChatGPT') { $SharedMasks }
     if ($apps -contains 'Chaty') { $ChatMask }
-    foreach ($a in 'Discord', 'Blizzard', 'Manus', 'Telegram', 'Microsoft Store') { if ($apps -contains $a) { $AppMasks[$a] } }
+    foreach ($a in @('Discord', 'Blizzard', 'Manus', 'Telegram', 'Microsoft Store') + @($DefaultApps | Where-Object { $_ -notin $BaseApps })) { if ($apps -contains $a) { $AppMasks[$a] } }
 }
 function Write-BackRule($apps) {
     $path = Get-PfConfigPath
@@ -2730,21 +3052,23 @@ function Invoke-RollbackBuild([int]$n) {
     $names = @(Get-UpdateNames $selected)
     Info "Закроются программы из списка: $(Get-AppText $selected). Сохраните работу, это 2-4 минуты. Список останется нынешним."
     if ($n -le 5) { Info 'Сайты сервисов и YouTube в браузере снова пойдут как весь компьютер.' }
+    elseif ($n -lt 14) { Info 'Сайты из списка останутся через VPN только в Chrome, Edge и Яндекс Браузере, а добавленные вами пойдут как весь компьютер.' }
     if (-not (Ask-Yes '  Закрыть программы и начать?')) { return }
     if (-not (Enter-Update $names)) { return }      # первым делом: запрет, Страж остановлен, программы закрыты
     $done = $false; $why = ''
     try {
         [IO.File]::WriteAllText($BackMark, "$n")
         Remove-Item -LiteralPath $OffFile -Force -ErrorAction SilentlyContinue      # прежние сборки про выключение не знают
+        if ($n -lt 14 -and !(Remove-Web)) { throw 'правила имён Windows не убрались' }      # про них она не знает
         if ($n -le 5) {      # сайтов, запрета веса 15 и нынешних папок в правиле она не понимает
             if (!(Remove-Sites)) { throw 'настройки браузеров не убрались' }
             Reset-WfpWeight
             [void](Close-Listed $names)
             Write-BackRule $selected
-        } elseif (@($selected | Where-Object { $_ -in $SiteOnly }).Count) {      # прежняя сборка искала бы имя сайта в путях файлов
-            Write-PfConfig @($selected | Where-Object { $_ -notin $SiteOnly })
         }
-        $site = @($selected | Where-Object { $_ -in $SiteOnly })      # следующее обновление вернёт сайт в список
+        # Имя сайта, которого прежняя сборка не знает, она искала бы в путях файлов. Свои сайты (site:адрес) ей не мешают.
+        $site = @($selected | Where-Object { $_ -in $SiteOnly -and !$_.StartsWith($OwnMark) -and !($n -ge 13 -and $_ -eq 'RuTracker') })
+        if ($n -gt 5 -and $site.Count) { Write-PfConfig @($selected | Where-Object { $_ -notin $site }) }      # следующее обновление вернёт сайт в список
         if ($site.Count -and (Test-Path -LiteralPath $OfferedFile)) {
             [IO.File]::WriteAllLines($OfferedFile, [string[]]@(Get-OfferedApps | Where-Object { $_ -notin $site }), (New-Object Text.UTF8Encoding $false))
         }
@@ -2763,7 +3087,7 @@ function Invoke-RollbackBuild([int]$n) {
     } elseif ($code) { Bad "$BackName на месте, но её проверка не пройдена. Подождите минуту и посмотрите на значок у часов. Программы пока не открывайте." }
     else { Ok "ПРЕЖНЯЯ СБОРКА ВОЗВРАЩЕНА ($BackName). Можно открывать программы." }
 }
-function Invoke-RollbackAny {      # «Вернуть прежнюю версию.cmd» и «Ещё»
+function Invoke-RollbackAny {      # «Вернуть прежнюю версию.cmd»
     $way = Get-RollbackWay
     if ($way -is [int]) { Invoke-RollbackBuild $way }
     elseif ($way -eq 'old') { Invoke-Rollback }
@@ -2773,6 +3097,7 @@ function Invoke-RollbackAny {      # «Вернуть прежнюю верси�
 # ---------------------------------------------------------------- установка / удаление
 function Invoke-InstallAll([bool]$ask = $true) {
     Title "Установка, $Build"
+    Sync-List
     $extra = Get-InstallApps
     $names = @(Get-UpdateNames $extra)
     Info "Закроются: $(Get-AppText $extra). $(if ($ask) { 'Сохраните в них работу. ' })Займёт 2-4 минуты."
@@ -2786,6 +3111,7 @@ function Invoke-InstallAll([bool]$ask = $true) {
         Remove-Item -LiteralPath $OffFile -Force -ErrorAction SilentlyContinue      # установка включает VPN Soft
         Write-Host "  1/5 клиент (выход: $ExitName)..."
         $clientInstalled = Install-SgClient
+        if (Test-Path -LiteralPath $WebCfg) { [void](Install-Web) }      # тот же клиент для сайтов: файл обновляется вместе с основным
         [void](Close-Listed $names)
         try { $direct = Get-DirectState } catch { $direct = 'none' }
         if ($direct -eq 'on' -or ($direct -eq 'none' -and (Test-DirectHere))) { $direct = if (Install-Direct) { 'on' } else { 'none' } }      # не запустился - WorkDesk идёт как раньше
@@ -2815,7 +3141,7 @@ function Invoke-InstallAll([bool]$ask = $true) {
         if ($clientInstalled -and $w.Ok -and $w.Permit) { Invoke-DeployCheck; $safe = !$script:deployFail }
         else { Bad 'Проверка с остановками пропущена. Готовность клиента или защиты не подтверждена.' }
     } finally { if (!$guarded) { Undo-Update $hadGuard } }
-    Write-Host '  5/5 сайты в браузере и значок у часов...'
+    Write-Host '  5/5 сайты и значок у часов...'
     [void](Update-Sites)
     if (!(Read-YtFile).on) { Info 'YouTube через VPN выключен, оставляю так.' }
     Install-Tray
@@ -2831,7 +3157,7 @@ function Invoke-UninstallAll {
     if ($a -ne 'да') { return }
     $k = @(Close-Listed (Get-RuleNames))
     if ($k.Count) { Info "закрыты программы из списка: $(($k | Sort-Object -Unique) -join ', ') - не открывайте их, пока не решите, как им выходить" }
-    if (Remove-Sites) { Ok 'настройки сайтов из браузеров убраны' }      # до папки Стража: в ней память о ней
+    if (Remove-Sites) { Ok 'настройки сайтов убраны' }      # до папки Стража: в ней память о ней
     if (Get-ScheduledTask -TaskName $GuardTask -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $GuardTask -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $GuardTask -Confirm:$false
     }
@@ -3138,7 +3464,8 @@ function Add-WfpBlocksFor($paths) {
 function Get-BlockPaths($names) {
     $names = @($names)
     $open = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($never -notcontains $_.Name) -and (Test-Match $_.Path $names) } | ForEach-Object { $_.Path })
-    $disk = @(Find-ProgramExe $names | Where-Object { Test-Blockable $_ $names })
+    $scan = Get-ScanArgs $names
+    $disk = @(Find-ProgramExe $scan[0] $scan[1] | Where-Object { Test-Blockable $_ $names })
     return @(@($open) + @($disk) | Where-Object { $_ } | Sort-Object -Unique)
 }
 function Remove-WfpAll {
@@ -3553,40 +3880,51 @@ function Invoke-SetExit {
 }
 
 # ---------------------------------------------------------------- подменю
-function Invoke-AppsMenu {
-    Title 'Программы VPN Soft'
-    try { $selected = Get-SelectedApps }
-    catch { Bad 'Не удалось прочитать правило ProxiFyre.'; Wait-Menu; return }
-    if ($null -eq $selected) { Bad 'Сначала установите VPN Soft.'; Wait-Menu; return }
-    $apps = @(Get-AppRows $selected)
-    for ($i = 0; $i -lt $apps.Count; $i++) {
-        $row = $apps[$i]
-        if ($row.Active) { $status = '[+] в списке'; $color = 'Cyan' }
-        elseif ($row.Included.Count) {
-            $status = "[~] только $($row.Included[0]) — выбрать, чтобы добавить вторую программу"
-            $color = 'Yellow'
-        } else { $status = '[-] вне списка'; $color = 'Gray' }
-        Write-Host ('  {0,2}  {1,-22} {2}' -f ($i+1), $row.Label, $status) -ForegroundColor $color
+function Invoke-AppsMenu {      # остаётся на экране, пока не нажмут просто Enter
+    while ($true) {
+        try { $selected = Get-SelectedApps } catch { Bad 'Список программ не читается.'; Wait-Menu; return }
+        if ($null -eq $selected) { Bad 'Сначала установите VPN Soft.'; Wait-Menu; return }
+        $stopped = (Test-Off) -or (Test-SgClientDisabled)
+        Show-Page 'Программы и сайты' @($(if ($stopped) { 'VPN Soft выключен: всё, что здесь включено, сейчас без интернета.' } else { "Включённое идёт в интернет только через $ExitName, остальное как обычно." }))
+        $do = New-Object System.Collections.ArrayList      # номер строки -> что сделать
+        $show = { param($on, $name, $note, $act)
+            [void]$do.Add($act)
+            $word, $color = if ("$on" -eq 'part') { 'часть', 'Yellow' } elseif ($on) { 'вкл', 'Green' } else { 'выкл', 'Gray' }
+            Write-Host ('  {0,2}  ' -f $do.Count) -NoNewline; Write-Host ('{0,-6}' -f $word) -NoNewline -ForegroundColor $color
+            Write-Host ('{0,-24}' -f $name) -NoNewline; Write-Host "  $note" -ForegroundColor DarkGray }
+        $gone = (Get-WebState) -in 'old', 'browser' -and (Get-YtState) -eq 'off' -and (Get-SiteState).State -in 'old', 'none'      # настройки сайтов убраны в меню или кем-то другим
+        $rows = @(Get-AppRows $selected)
+        $draw = { param($r)
+            $on = if ($gone -and (Test-SiteOnly $r.Members)) { $false } elseif ($r.Active) { $true } elseif ($r.Included.Count) { 'part' } else { $false }
+            $note = if ("$on" -eq 'part') { "сейчас только $($r.Included -join ', ')" } elseif ("$($r.Members[0])".StartsWith($OwnMark)) { 'добавлен вами, номер уберёт его' } else { '' }
+            & $show $on $r.Label $note $(if ($gone -and $r.Active -and !$on) { ,@('sites', $true) } else { ,@('app', $r) }) }
+        Write-Host '  ПРОГРАММЫ вместе с их сайтами' -ForegroundColor Cyan
+        foreach ($r in $rows) { if (!(Test-SiteOnly $r.Members)) { & $draw $r } }
+        if (Test-DirectHere) { $d = (Get-DirectState) -eq 'on'; & $show $d $DirectApp $(if ($d) { 'напрямую, мимо VPN' } else { 'как весь компьютер' }) @('direct', !$d) }
+        Write-Host ''
+        Write-Host '  ТОЛЬКО САЙТЫ' -ForegroundColor Cyan
+        if ($gone) { Write-Host '  Настройки сайтов убраны, сайты идут как весь компьютер. Номер любого сайта вернёт их все.' -ForegroundColor Yellow }
+        $y = (Read-YtFile).on -and !$gone
+        & $show $y 'YouTube' $(if ($y -and (Get-YtState) -eq 'foreign') { 'в Chrome или Edge мешает чужая настройка прокси' }) @('youtube', !$y)
+        foreach ($r in $rows) { if (Test-SiteOnly $r.Members) { & $draw $r } }
+        Write-Host ''
+        Show-Item '0' $(if ($stopped) { 'Включить всё' } else { 'Выключить всё' }) $(if (!$stopped) { 'программы и сайты из списка останутся без интернета, но не закроются' })
+        Write-Host ''
+        Write-Host '  Когда переключаете программу, программы из списка закроются. Сайты переключаются сразу.' -ForegroundColor DarkGray
+        $a = (Read-Host '  Номер, чтобы включить или выключить (просто Enter - назад)').Trim()
+        if (!$a) { return }
+        $index = 0
+        if (![int]::TryParse($a, [ref]$index) -or $index -lt 0 -or $index -gt $do.Count) { continue }
+        if (!$index) { if (@(Set-Power $stopped)[-1] -eq $true) { return }; Wait-Menu; continue }      # получилось - видно в строке состояния
+        $what, $x = $do[$index - 1]
+        switch ($what) {
+            'direct' { Set-DirectApp $x }
+            'youtube' { Set-Youtube $x }
+            'sites' { if (Update-Sites) { Ok "Сайты из списка снова идут через $ExitName." } }
+            'app' { if ($x.Active) { Invoke-RemoveApp $x.Members } else { Invoke-AddApp $x.Members } }
+        }
+        Write-Host ''; [void](Read-Host 'Enter - к списку')
     }
-    $direct = Get-DirectState
-    $directNo = if (Test-DirectHere) { $apps.Count + 1 } else { -1 }
-    $status = if ($direct -eq 'on') { '[+] напрямую, мимо VPN' } else { '[-] как весь компьютер' }
-    if ($directNo -gt 0) { Write-Host ('  {0,2}  {1,-22} {2}' -f $directNo, $DirectApp, $status) -ForegroundColor $(if ($direct -eq 'on') { 'Green' } else { 'Gray' }) }
-    $youtube = Get-YtState
-    $youtubeNo = [Math]::Max($directNo, $apps.Count) + 1
-    $status = switch ($youtube) { 'on' { '[+] сайты YouTube через VPN Soft' } 'foreign' { '[-] в браузере чужая настройка прокси' } default { '[-] как весь компьютер' } }
-    Write-Host ('  {0,2}  {1,-22} {2}' -f $youtubeNo, 'YouTube в браузере', $status) -ForegroundColor $(if ($youtube -eq 'on') { 'Green' } else { 'Gray' })
-    Write-Host '   0  Добавить другую программу'
-    $answer = (Read-Host '  Номер — добавить или убрать, Enter — назад').Trim()
-    if (!$answer) { return }
-    $index = 0
-    if (![int]::TryParse($answer,[ref]$index) -or $index -lt 0 -or $index -gt $youtubeNo) { return }
-    if (!$index) { Invoke-AddApp }
-    elseif ($index -eq $directNo) { Set-DirectApp ($direct -ne 'on') }
-    elseif ($index -eq $youtubeNo) { Set-Youtube ($youtube -ne 'on') }
-    elseif ($apps[$index-1].Active) { Invoke-RemoveApp $apps[$index-1].Members }
-    else { Invoke-AddApp $apps[$index-1].Members }
-    Wait-Menu
 }
 # ---------------------------------------------------------------- выключить и включить
 # Выключено: клиент остановлен, а Страж не даёт разрешения Windows. Программы открыты, но без интернета, сайты из списка не открываются.
@@ -3617,7 +3955,7 @@ function Set-Power([bool]$on) {      # $true - получилось; без во
     do { Start-Sleep -Milliseconds 300; $w = Get-WfpState } while ($w.Ok -and !$w.Permit -and (Get-Date) -lt $until)
     if ($r.State -eq 'OK' -and $w.Permit) { Ok "Включено, выход: $ExitName."; return $true }
     elseif ($w.Permit) { Info 'Включено, но выход пока не подтверждён. Подождите минуту.' }
-    else { Bad 'Клиент включён, но Страж не дал разрешения: программы из списка без интернета. Поставьте VPN Soft заново (4, затем 2).' }
+    else { Bad 'Клиент включён, но Страж не дал разрешения: программы из списка без интернета. Поставьте VPN Soft заново (1, затем 1).' }
 }
 
 # ---------------------------------------------------------------- обновление с GitHub
@@ -3635,7 +3973,7 @@ function Receive-File([string]$url, [int]$max, [int]$sec, [int]$port) {      # �
         return $null
     } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
 }
-function Read-UpdateInfo([byte[]]$json, [byte[]]$sig, [string]$key, [string]$allowed) {      # проверенное описание выпуска; не сошлось - ошибка
+function Assert-Signed([byte[]]$json, [byte[]]$sig, [string]$key) {      # подпись автора; не сошлась - ошибка
     $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
     try {
         $rsa.PersistKeyInCsp = $false
@@ -3644,6 +3982,9 @@ function Read-UpdateInfo([byte[]]$json, [byte[]]$sig, [string]$key, [string]$all
         try { $raw = [Convert]::FromBase64String([Text.Encoding]::ASCII.GetString($sig).Trim()) } catch { throw 'подпись не читается' }
         if (!$rsa.VerifyData($json, 'SHA256', $raw)) { throw 'подпись не сошлась' }
     } finally { $rsa.Dispose() }
+}
+function Read-UpdateInfo([byte[]]$json, [byte[]]$sig, [string]$key, [string]$allowed) {      # проверенное описание выпуска; не сошлось - ошибка
+    Assert-Signed $json $sig $key
     $j = [Text.Encoding]::UTF8.GetString($json) | ConvertFrom-Json
     $files = @($j.files | ForEach-Object { [string]$_ })
     if ("$($j.build)" -notmatch '^\d{1,6}$' -or "$($j.sha256)" -notmatch '^[0-9A-Fa-f]{64}$' -or !$files.Count -or 'files/VPN Soft.ps1' -notin $files) { throw 'описание выпуска неполное' }
@@ -3669,13 +4010,13 @@ function Get-Release([string]$repo, [string]$key, [int]$port, [string]$allowed) 
 }
 function Start-ReleaseCheck {      # в фоне: меню не ждёт
     if (!$Repo -or !$UpdateKey) { return $null }
-    $code = (@('Receive-File', 'Test-Online', 'Read-UpdateInfo', 'Get-Release') | ForEach-Object { "function $_ {" + (Get-Item "function:$_").Definition + '}' }) -join "`n"
+    $code = (@('Receive-File', 'Test-Online', 'Assert-Signed', 'Read-UpdateInfo', 'Get-Release', 'Read-List', 'Get-List') | ForEach-Object { "function $_ {" + (Get-Item "function:$_").Definition + '}' }) -join "`n"
     $ps = [powershell]::Create()
-    [void]$ps.AddScript('param($repo, $key, $port, $allowed)' + "`n$code`nGet-Release `$repo `$key `$port `$allowed").AddArgument($Repo).AddArgument($UpdateKey).AddArgument($Port).AddArgument($UpdateNames)
+    [void]$ps.AddScript('param($repo, $key, $port, $allowed)' + "`n$code`n`$b = 0; try { `$b = [int](Get-Release `$repo `$key `$port `$allowed).Build } catch {}; `$l = `$null; try { `$l = Get-List `$repo `$key `$port } catch {}; [pscustomobject]@{ Build = `$b; List = `$l }").AddArgument($Repo).AddArgument($UpdateKey).AddArgument($Port).AddArgument($UpdateNames)
     return @{ Ps = $ps; Ar = $ps.BeginInvoke() }
 }
 function Complete-ReleaseCheck($job) {      # номер выпуска или 0; ошибки не показываются: строки о новой версии просто нет
-    try { $r = @($job.Ps.EndInvoke($job.Ar)) | Select-Object -Last 1; return [int]$r.Build } catch { return 0 } finally { $job.Ps.Dispose() }
+    try { $r = @($job.Ps.EndInvoke($job.Ar)) | Select-Object -Last 1; $script:newList = $r.List; return [int]$r.Build } catch { return 0 } finally { $job.Ps.Dispose() }
 }
 function Read-UpdateZip([byte[]]$zip, $info) {      # имя -> байты; состав архива должен точно совпасть с подписанным
     if ((Get-BytesSha $zip) -ne $info.Sha) { throw 'архив не тот: не совпала контрольная сумма' }
@@ -3747,39 +4088,124 @@ function Invoke-Update {      # $true - файлы заменены, устан�
     return $true
 }
 
+# ---------------------------------------------------------------- список программ и сайтов со страницы
+# list.json устроен как version.json: info - описание (list - номер, need - с какой сборки понятен, apps - записи) и sig - подпись того же автора.
+# Запись: name, masks (части пути; нет их - это только сайт), known (обычные места в профиле), sites, voice, human. Имя уже есть здесь -
+# запись дополняет его. Имена со страницы в путях не ищутся, только masks. Убирать запись из списка нельзя: у кого программа стоит, для
+# того она стала бы чужим именем.
+function Read-List([byte[]]$raw, [string]$key) {      # проверенный список; одна непонятная запись - ошибка, и действует прежний
+    try { $j = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json; $json = [Convert]::FromBase64String([string]$j.info) } catch { throw 'список не читается' }
+    Assert-Signed $json ([Text.Encoding]::ASCII.GetBytes([string]$j.sig)) $key
+    $l = [Text.Encoding]::UTF8.GetString($json) | ConvertFrom-Json
+    if ("$($l.list)" -notmatch '^\d{1,6}$' -or "$($l.need)" -notmatch '^\d{1,6}$') { throw 'список неполный' }
+    $wide = 'windows', 'system32', 'syswow64', 'program files', 'program files (x86)', 'windowsapps', 'programdata', 'users', 'appdata', 'local', 'roaming', 'programs', 'downloads', 'desktop', 'documents', 'microsoft', 'temp', 'google', 'bin'
+    $apps = @(foreach ($a in @($l.apps | Where-Object { $_ })) {
+        $x = [pscustomobject]@{ Name = [string]$a.name; Human = $a.human -eq $true; Masks = @(); Known = @(); Sites = @(); Voice = @() }
+        foreach ($f in 'Masks', 'Known', 'Sites', 'Voice') { $x.$f = @($a.$f | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+        if ($x.Name -notmatch '^[A-Za-z0-9][A-Za-z0-9 .+-]{2,38}[A-Za-z0-9+]$') { throw "имя в списке не то: $($x.Name)" }
+        foreach ($m in $x.Masks) { if ($m -notmatch '^\\[^/:*?"<>|]{4,120}$' -or $m.Trim('\').Length -lt 4 -or $m.Trim('\') -in $wide) { throw "папка в списке не та: $m" } }
+        foreach ($k in $x.Known) { if ($k -notmatch '^(AppData|\.local)\\[^/:*?"<>|]{4,200}\.exe$') { throw "место программы в списке не то: $k" } }
+        foreach ($d in $x.Sites + $x.Voice) { if ($d -cnotmatch '^([a-z0-9-]{1,63}\.)+[a-z0-9-]{2,63}$' -or $d -match '^[\d.]+$') { throw "сайт в списке не тот: $d" } }
+        if (!$x.Masks.Count -and !$x.Sites.Count) { throw "пустая запись в списке: $($x.Name)" }
+        $x
+    })
+    return [pscustomobject]@{ List = [int]$l.list; Need = [int]$l.need; Apps = $apps; Raw = $raw }
+}
+function Get-List([string]$repo, [string]$key, [int]$port) {      # $null - нет связи или списка на странице
+    $raw = Receive-File "https://raw.githubusercontent.com/$repo/main/list.json" 65536 5 $port
+    if ($raw) { return Read-List $raw $key }
+}
+function Import-List($l) {      # записи списка - в таблицы программы и в выписку для Стража
+    if (@($l.Apps | Where-Object { $_.Name -in ($Forbidden + $Browsers + $DirectApp) }).Count) { throw 'в списке служебное имя' }
+    $join = { param($a, $b) return ,@(@($a) + @($b) | Where-Object { $_ } | Select-Object -Unique) }
+    $text = @($l.Apps | Where-Object { $_.Name -notin $BaseApps } | ForEach-Object { $_.Name }) + @($l.Apps | ForEach-Object { $_.Known } | Where-Object { $_ })
+    New-Item -ItemType Directory -Force -Path $GuardDir -ErrorAction Stop | Out-Null
+    [IO.File]::WriteAllLines($ListGuard, [string[]]$text, (New-Object Text.UTF8Encoding $false))      # раньше правила: Страж не должен искать имя в путях
+    foreach ($a in $l.Apps) {
+        $n = @($DefaultApps -eq $a.Name)[0]
+        if (!$n) {
+            $n = $a.Name
+            $script:AppGroups += ,@($n); $script:DefaultApps += $n; $script:NewApps += $n; $script:PlainApps += $n
+            if (!$a.Masks.Count) { $script:SiteOnly += $n }
+        } elseif ($a.Masks.Count) { $script:SiteOnly = @($SiteOnly | Where-Object { $_ -ne $n }) }
+        if ($a.Masks.Count) { $AppMasks[$n] = & $join $AppMasks[$n] $a.Masks }
+        if ($a.Sites.Count) { $SiteDomains[$n] = & $join $SiteDomains[$n] $a.Sites }
+        if ($a.Voice.Count) { $VoicePages[$n] = & $join $VoicePages[$n] $a.Voice }
+        if ($a.Human -and $n -notin $HumanApps) { $script:HumanApps += $n }
+    }
+    $script:AllMasks = @($AppMasks.Values | ForEach-Object { $_ } | Select-Object -Unique)
+    $script:ListNum = $l.List
+    Update-ListData
+}
+function Save-List($l) { Import-List $l; [IO.File]::WriteAllBytes("$ListFile.new", $l.Raw); Move-Item -LiteralPath "$ListFile.new" $ListFile -Force -ErrorAction Stop }
+function Sync-List {      # установка: новое в списке ставится сразу. Нет связи - позже предложит меню
+    if (!$Repo -or !$UpdateKey) { return }
+    try { $l = Get-List $Repo $UpdateKey $Port; if ($l -and $l.List -gt $ListNum -and $l.Need -le $Num) { Save-List $l } } catch { Info "Новый список программ не взят: $(Get-ErrText $_)" }
+}
+function Get-ListNews($l) {      # что в списке нового для этого компьютера: имена и закроются ли программы. $null - ничего
+    if (!$l -or $l.List -le $ListNum -or $l.Need -gt $Num) { return $null }
+    $sel = @(try { Get-SelectedApps | ForEach-Object { $_ } } catch {})
+    $new = @($l.Apps | Where-Object { $_.Name -notin $DefaultApps })
+    $old = @($l.Apps | Where-Object { $_.Name -in $sel -and $_.Name -in $DefaultApps })
+    $masks = @($new | ForEach-Object { $_.Masks }) + @($old | ForEach-Object { $_.Masks } | Where-Object { $_ -notin $AllMasks })
+    $sites = @(foreach ($a in $old) { @($a.Sites | Where-Object { $_ -notin $SiteDomains[$a.Name] }) + @($a.Voice | Where-Object { $_ -notin $VoicePages[$a.Name] }) })
+    if (!$new.Count -and !$masks.Count -and !$sites.Count) { return $null }
+    return @{ Names = @($new | ForEach-Object { $_.Name }); Close = [bool]$masks.Count }
+}
+function Invoke-UpdateList($l) {
+    Title 'Новое в списке'
+    try {
+        $was = @(Get-SelectedApps | ForEach-Object { $_ })
+        Save-List $l
+        $apps = Get-InstallApps
+        $new = @($apps | Where-Object { $_ -notin $was })
+        if (!(Set-Apps $apps $new)) { return $false }
+    } catch { Bad "Не добавлено: $(Get-ErrText $_). Повторить можно в меню, 1."; return $false }
+    Ok "$(if ($new.Count) { "Добавлено: $($new -join ', ')" } else { 'Список обновлён' })."
+    return $true
+}
+
 # ---------------------------------------------------------------- меню
 function Get-StateLine($s) {      # одна строка: цвет и текст
     if (!$s.Pf -and !$s.Guard -and !$s.ClientTask) { return @('Yellow', 'Не установлено') }
-    if ($s.Off) { return @('Gray', 'Выключено: программы и сайты из списка без интернета') }
-    if ($s.ClientTask -eq 'Disabled') { return @('Red', 'Остановлено Стражем: выход шёл не через ваш сервер') }
-    $rows = @(foreach ($k in @('pf', 'client', 'guard', 'wfp', 'exit') + $(if ($s.Direct -eq 'on') { 'direct' })) { if ($k) { ,(Get-StatusRow $k $s) } })
+    if ($s.Off) { return @('Yellow', 'Выключено. Программы и сайты из списка без интернета. Включить: нажмите 2, потом 0') }
+    if ($s.ClientTask -eq 'Disabled') { return @('Red', 'Остановлено: выход шёл не через ваш сервер') }
+    $rows = @(foreach ($k in @('pf', 'client', 'guard', 'wfp', 'exit') + $(if ($s.Direct -eq 'on') { 'direct' }) + $(if ($s.WebOn) { 'web' })) { if ($k) { ,(Get-StatusRow $k $s) } })
     $bad = @($rows | Where-Object { $_[1] -eq 'Red' } | ForEach-Object { $_[0] })
     if ($bad.Count) { return @('Red', "Не работает: $($bad -join ', ')") }
     if ($s.Exit -eq 'Pending') { return @('Yellow', 'Запущено, проверяю выход...') }
     $unsure = @($rows | Where-Object { $_[1] -eq 'Yellow' } | ForEach-Object { $_[0] })
     if ($unsure.Count) { return @('Yellow', "Запущено, не подтверждено: $($unsure -join ', ')") }
-    return @('Green', "Работает, $ExitName")
+    return @('Green', "Работает. Программы и сайты из списка идут через $ExitName")
 }
 function Get-NewBuild([int]$installed, [int]$remote) {      # о какой новой версии сказать: из интернета или уже лежащей в папке
     if ($remote -gt $Num -and $remote -gt $installed) { return $remote }
     if ($installed -ne 0 -and $installed -lt $Num) { return $Num }
     return 0
 }
-function Get-MenuLines($s, [int]$installed, [int]$remote) {
+function Get-MenuLines($s, [int]$installed, [int]$remote, $news) {      # строки: цвет, текст, пояснение серым
     $color, $text = Get-StateLine $s
     $new = Get-NewBuild $installed $remote
+    $item = { param($key, $name, $note) ,@('White', ('  {0}  {1,-28}' -f $key, $name), "  $note") }
     ,@('Cyan', "  VPN SOFT, сборка $(if ($installed -gt 0) { $installed } else { $Num })")
     ,@($color, "  $text")
-    if ($new) { ,@('Yellow', "  Вышла новая версия: сборка $new") }
-    elseif ($color -eq 'Red' -and $installed) { ,@('Gray', '  Исправить: 4, затем 2') }
+    if ($color -eq 'Red' -and $installed -and !$new) { ,@('Gray', "  Подождите минуту. Не прошло - нажмите $(if ($news) { 0 } else { 1 }), потом 1 «Поставить заново»") }
+    if ($new -and $installed) { ,@('Yellow', "  Вышла новая сборка $new") }
+    elseif ($news -and $installed) { ,@('Yellow', "  $(if ($news.Names.Count) { "Новое в списке: $($news.Names -join ', ')" } else { 'Список программ и сайтов обновился' })") }
     ,@('Gray', '')
-    if (!$installed) { ,@('White', '  1  Установить (программы из списка закроются)') } elseif ($new) { ,@('White', '  1  Обновить (программы из списка закроются)') }
+    $busy = !$installed -or $new -or $news      # место 1 занято
+    if (!$installed) { & $item 1 'Установить' 'понадобится ваша ссылка доступа, 2-4 минуты' }
+    elseif ($new) { & $item 1 'Обновить' 'закроет программы из списка, 3-5 минут' }
+    elseif ($news) { & $item 1 $(if ($news.Names.Count) { 'Добавить новое' } else { 'Обновить список' }) $(if ($news.Close) { 'закроет программы из списка, меньше минуты' } else { 'сразу, ничего не закроется' }) }
+    else { & $item 1 'Установка и удаление' 'поставить заново, вернуть прежнюю сборку, удалить' }
     if ($installed) {
-        ,@('White', "  2  $(if ($s.Off -or $s.ClientTask -eq 'Disabled') { 'Включить' } else { 'Выключить' })")
-        ,@('White', '  3  Программы')
+        & $item 2 'Программы и сайты' 'посмотреть список, включить или выключить'
+        & $item 3 'Добавить сайт или программу' 'сайт просто по его адресу'
     }
-    ,@('White', '  4  Ещё')
-    ,@('White', '  Enter  закрыть')
+    & $item 4 'Выход' $(if ($installed) { 'VPN Soft продолжит работать' })
+    if ($busy) { & $item 0 'Установка и удаление' 'проверить, вернуть прежнюю сборку, удалить' }
+    ,@('Gray', '')
+    ,@('DarkGray', '  Нажмите цифру.')
 }
 function Start-ExitProbe([int]$try) {      # выход проверяется в фоне
     $url = @('https://api.ipify.org', 'https://checkip.amazonaws.com/')[$try - 1]
@@ -3799,34 +4225,50 @@ function Read-Choice([scriptblock]$changed) {      # нажатая клавиш
         Start-Sleep -Milliseconds 100
     }
 }
-function Invoke-MoreMenu {
-    Title 'Ещё'
+function Invoke-SetupMenu {
     $way = Get-RollbackWay
+    $here = [bool](Get-InstalledBuild)
+    Show-Page 'Установка и удаление' @()
+    Show-Item '1' $(if ($here) { 'Поставить заново' } else { 'Установить' }) $(if ($here) { 'если что-то не работает: закроет программы из списка, 2-4 минуты' })
+    if ($way -is [int]) { Show-Item '2' "Вернуть сборку $way" 'закроет программы из списка, список останется' }
+    if ($here) {
+        Show-Item '3' 'Проверить' 'подробно покажет, что работает, а что нет'
+        Show-Item '4' 'Удалить VPN Soft' 'программы из списка пойдут как весь компьютер'
+        Show-Item '5' 'Настройки' 'свой сервер, значок у часов, проверки защиты'
+    }
+    Write-Host '  Enter  назад' -ForegroundColor DarkGray
+    $c = Read-Choice { $false }
+    if ($c -eq '1') { Invoke-InstallAll; Wait-Menu }
+    elseif ($c -eq '2' -and $way -is [int]) { Invoke-RollbackBuild $way; Wait-Menu }
+    elseif (!$here) { return }
+    elseif ($c -eq '3') { Invoke-Check; Wait-Menu }
+    elseif ($c -eq '4') { Invoke-UninstallAll; Wait-Menu }
+    elseif ($c -eq '5') { Invoke-ExtraMenu }
+}
+function Invoke-ExtraMenu {
     $old = $OldName -and (Test-Path "$PrevDir\done.txt")
-    Write-Host '  1  Состояние и проверка'
-    Write-Host '  2  Поставить заново'
-    Write-Host '  3  Свой сервер (ссылка vless://)'
-    if ($way -is [int]) { Write-Host "  4  Вернуть сборку $way" }
-    if ($old) { Write-Host '  5  Вернуть версию до VPN Soft' }
-    Write-Host '  6  Убрать наши настройки из Chrome и Edge'
-    Write-Host '  7  Проверить обрыв (клиент выключится на минуту)'
-    Write-Host '  8  Проверить запрет Windows (ничего не закрывает)'
-    Write-Host '  9  Удалить всё'
-    Write-Host '  0  Перезапустить значок'
-    Write-Host '  Enter  назад'
+    Show-Page 'Настройки' @()
+    Show-Item '1' 'Свой сервер' 'выходить через другой сервер по ссылке vless://'
+    Show-Item '2' 'Перезапустить значок' 'если его нет у часов'
+    Show-Item '3' 'Убрать настройки сайтов' 'сайты пойдут как весь компьютер, программы останутся'
+    Show-Item '4' 'Проверить обрыв' 'программы из списка на минуту останутся без связи'
+    Show-Item '5' 'Проверить запрет' 'не выпустит ли Windows программу мимо VPN, ничего не закрывает'
+    if ($old) { Show-Item '6' 'Вернуть самую первую' 'версия, которая стояла до VPN Soft' }
+    Write-Host '  Enter  назад' -ForegroundColor DarkGray
     switch (Read-Choice { $false }) {
-        '1' { Invoke-Check; Wait-Menu }
-        '2' { Invoke-InstallAll; Wait-Menu }
-        '3' { Invoke-SetExit; Wait-Menu }
-        '4' { if ($way -is [int]) { Invoke-RollbackBuild $way; Wait-Menu } }
-        '5' { if ($old) { Invoke-Rollback; Wait-Menu } }
-        '6' { Title 'Настройки браузеров'; if (Remove-Sites) { Ok 'Наши настройки убраны, сайты в браузере идут как весь компьютер. Вернёт их «Поставить заново».' }; Wait-Menu }
-        '7' { Invoke-KillTest; Wait-Menu }
-        '8' { Invoke-WfpTest; Wait-Menu }
-        '9' { Invoke-UninstallAll; Wait-Menu }
-        '0' { Title 'Значок у часов'; Install-Tray; Wait-Menu }
+        '1' { Invoke-SetExit; Wait-Menu }
+        '2' { Title 'Значок у часов'; Install-Tray; Wait-Menu }
+        '3' { Title 'Настройки сайтов'; if (Remove-Sites) { Ok 'Убраны. Вернуть: 1, потом 1 «Поставить заново».' }; Wait-Menu }
+        '4' { Invoke-KillTest; Wait-Menu }
+        '5' { Invoke-WfpTest; Wait-Menu }
+        '6' { if ($old) { Invoke-Rollback; Wait-Menu } }
     }
 }
+
+# Список со страницы, который уже взят на этом компьютере. Не читается - действует свой, а меню предложит взять его снова.
+try { if (Test-Path -LiteralPath $ListFile) { $l = Read-List ([IO.File]::ReadAllBytes($ListFile)) $UpdateKey; if ($l.Need -le $Num) { Import-List $l } } }
+catch { Write-Journal "список со страницы не прочитан: $(Get-ErrText $_)" }
+try { Import-OwnSites (Get-RuleNames) } catch {}      # сайты, которые добавил пользователь
 
 # Пока установлена версия под прежним именем, проверки идут с её контрольной программой: новой в правиле ещё нет.
 try { $n = @(Get-RuleNames); if ($OldProbe -in $n -and $Probe -notin $n) { $Probe = $OldProbe } } catch {}
@@ -3849,13 +4291,17 @@ while ($true) {
         $probeJob = $null
         if ($s.Client -and !$s.Off) { $probeJob = Start-ExitProbe 1; if ($probeJob) { $s.Exit = 'Pending' } }
     }
-    $lines = @(Get-MenuLines $s $installed $remote)
+    $news = Get-ListNews $newList
+    $lines = @(Get-MenuLines $s $installed $remote $news)
     if (!$shown) { $pack = Start-LogPack $s; Write-Journal "меню: $(($lines | Select-Object -First 3 | ForEach-Object { $_[1].Trim() }) -join ' | ')"; $shown = $true }
     Clear-Host
     Write-Host ''
-    foreach ($l in $lines) { Microsoft.PowerShell.Utility\Write-Host $l[1] -ForegroundColor $l[0] }
+    foreach ($l in $lines) {
+        Microsoft.PowerShell.Utility\Write-Host $l[1] -ForegroundColor $l[0] -NoNewline
+        Microsoft.PowerShell.Utility\Write-Host "$($l[2])" -ForegroundColor DarkGray
+    }
     $choice = Read-Choice {
-        if ($check -and $check.Ar.IsCompleted) { $script:remote = Complete-ReleaseCheck $check; $script:check = $null; if ($script:remote -gt $Num) { return $true } }
+        if ($check -and $check.Ar.IsCompleted) { $script:remote = Complete-ReleaseCheck $check; $script:check = $null; if ($script:remote -gt $Num -or (Get-ListNews $script:newList)) { return $true } }
         if ($probeJob -and $probeJob.P.HasExited) {
             $r = Convert-IpResult @{ Code = $probeJob.P.ExitCode; Out = $probeJob.P.StandardOutput.ReadToEnd() } $ExitIp
             if ($r.State -eq 'Error' -and $probeJob.Try -eq 1) { $script:probeJob = Start-ExitProbe 2; if ($script:probeJob) { return $false } }
@@ -3865,19 +4311,21 @@ while ($true) {
         return $false
     }
     if ($choice -eq 'redraw') { continue }
-    if ($choice -eq '') { Wait-LogPack 4000; exit }
+    if ($choice -in '', '4') { Wait-LogPack 4000; exit }
     Write-Journal "нажато $choice"
-    if ($choice -notin '1', '2', '3', '4') { continue }
-    if ($choice -in '1', '2', '3' -and -not (Save-Previous)) { Wait-Menu; $s = $null; continue }      # до первого изменения - копия прежней версии
+    if ($choice -notin '0', '1', '2', '3') { continue }
+    if (-not (Save-Previous)) { Wait-Menu; $s = $null; continue }      # до первого изменения - копия прежней версии
     switch ($choice) {
         '1' {
             $new = Get-NewBuild $installed $remote
             if ($new -gt $Num) { if (Invoke-Update) { Start-Sleep -Seconds 3; exit }; Wait-Menu }
             elseif ($new -or !$installed) { Invoke-InstallAll $false; Wait-Menu }      # новая версия уже в папке или первая установка
+            elseif ($news) { [void](Invoke-UpdateList $newList); Wait-Menu }
+            else { Invoke-SetupMenu }
         }
-        '2' { if ($installed) { if (@(Set-Power ($s.Off -or $s.ClientTask -eq 'Disabled'))[-1] -ne $true) { Wait-Menu } } }      # получилось - видно в строке состояния
-        '3' { if ($installed) { Invoke-AppsMenu } }
-        '4' { if (Save-Previous) { Invoke-MoreMenu } else { Wait-Menu } }
+        '2' { if ($installed) { Invoke-AppsMenu } }
+        '3' { if ($installed) { Invoke-AddMenu } }
+        '0' { Invoke-SetupMenu }
     }
     $s = $null; $shown = $false
 }

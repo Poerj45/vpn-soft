@@ -32,7 +32,7 @@ $Port      = 10818
 $SgcProg   = 'C:\Program Files\SG-Client'
 $SgcData   = 'C:\ProgramData\SG-Client'
 $SgcTask   = 'SG-Client ChatGPT'
-$Num       = 14
+$Num       = 15
 $Build     = "сборка $Num"
 $PfSvc     = 'ProxiFyreService'
 $GuardDir  = 'C:\ProgramData\ChatGPT-Guard'
@@ -126,6 +126,8 @@ $WebTask = 'VPN Soft sites'
 $WebDns  = '127.10.81.53'
 $WebIp   = '127.10.81.1'
 $WebNote = 'VPN Soft'      # по этой пометке узнаём свои правила имён
+$WebList = "$SgcData\sites-names.txt"      # какие правила имён нужны: по нему Страж убирает их, пока клиент сайтов не отвечает, и возвращает
+$WebBusy = Join-Path $GuardDir 'sites.busy'      # меню само занято сайтами, Страж в них не вмешивается (не дольше 2 минут)
 # Только в браузере: здесь программам нужны другие порты (игры Blizzard, голос) или это нужно самой VPN Soft (обновление, проверка адреса).
 $WebOnly = @('battle.net', 'blizzard.com', 'worldofwarcraft.com', 'discord.media', 'livekit.cloud', 'github.com', 'githubusercontent.com', 'ipify.org', 'amazonaws.com')
 # Сайт, который добавил пользователь, лежит в правиле ProxiFyre с этой приставкой: такого имени файла в Windows не бывает
@@ -474,16 +476,16 @@ function Edit-RuleNames($add, $drop) {      # только для сайтов: 
 function Test-SiteOnly($names) { return !@($names | Where-Object { $_ -notin $SiteOnly }).Count }
 function Set-Apps($apps, $added) {      # новый список программ: правило, запрет, сайты. $true - ProxiFyre работает
     $old = @(Get-RuleNames)
-    if (!@(Expand-AppRules $apps | Where-Object { $_ -notin $old -and $_ -notin $SiteOnly }).Count) {      # прибавились только сайты
+    $close = @(Expand-AppRules $apps | Where-Object { $_ -notin $old -and $_ -notin $SiteOnly })
+    if (!$close.Count) {      # прибавились только сайты
         Edit-RuleNames @($added) @()
         Save-OfferedApps $added
         return [bool](Update-Sites)
     }
     $block = @(Get-BlockPaths (Expand-AppRules $apps))
-    Write-PfConfig $apps $block
+    Add-WfpBlocksFor $block      # до правила: пока ProxiFyre перезапускается, новая программа тоже под запретом
+    $started = Switch-Pf $close $apps $block
     Save-OfferedApps $added
-    $started = Restart-Pf
-    [void](Add-WfpBlocksFor $block)
     [void](Update-Sites)
     return [bool]$started
 }
@@ -586,15 +588,53 @@ function Set-GuardPause([bool]$on) {   # меню само останавлив�
 }
 function Restart-Pf {
     Set-GuardPause $true
-    try { Restart-PfCore } finally { Set-GuardPause $false }
+    try { Restart-PfCore @(Get-RuleNames) } finally { Set-GuardPause $false }
 }
-function Restart-PfCore {
-    # Без работающего ProxiFyre программы из списка пошли бы мимо VPN. Поэтому они закрываются ДО остановки
-    # ProxiFyre и закрываются снова каждые доли секунды, пока ProxiFyre не запустит маршрутизатор (строка в его журнале).
+# Переключение одной программы. ProxiFyre читает список только при запуске, поэтому перезапускается, но закрывается одна $close.
+# Остальные остаются открытыми: по файлу guard.keep Страж снимает разрешение Windows (и держит то, что они запустили), так что мимо
+# выхода они не идут. Когда ProxiFyre снова ведёт программы, Страж сбрасывает их старые соединения и возвращает разрешение.
+function Switch-Pf($close, $apps, $files = @(), [string]$direct = '') {      # $true - ProxiFyre работает
+    $keep = Join-Path $GuardDir 'guard.keep'
+    $held = Join-Path $GuardDir 'guard.held'      # ответ Стража: всё удержано
+    $names = @($close | Where-Object { $_ -and $_.Length -ge 4 })
+    $script:closedAll = $false
+    Set-GuardPause $true
+    try {
+        [IO.File]::Delete($held)
+        [IO.File]::WriteAllText($keep, '')
+        $until = (Get-Date).AddSeconds(12)
+        do { Start-Sleep -Milliseconds 200 } while (!(Test-Path -LiteralPath $held) -and (Get-Date) -lt $until)
+        $w = Get-WfpState
+        if (!(Test-Path -LiteralPath $held) -or !$w.Ok -or $w.Permit) {      # Страж не ответил: держать программы открытыми без него нельзя
+            [IO.File]::Delete($keep)
+            $script:closedAll = $true
+            Info 'Страж не ответил, поэтому закрываю все программы из списка.'
+            $names += @(Get-RuleNames)
+        }
+        if ($null -ne $apps) { Write-PfConfig $apps $files }
+        if ($direct) { Write-DirectRule $direct }
+        if ($script:closedAll) { $names = @(@($names) + @(Get-RuleNames) | Sort-Object -Unique) }
+        $ok = Restart-PfCore $names
+    } finally { try { [IO.File]::Delete($keep) } catch {}; Set-GuardPause $false }
+    if ($ok -and !(Test-Off)) {
+        $until = (Get-Date).AddSeconds(20)
+        do { Start-Sleep -Milliseconds 300; $w = Get-WfpState } while ($w.Ok -and !$w.Permit -and (Get-Date) -lt $until)
+        if ($w.Ok -and !$w.Permit) { Info 'Страж ещё не вернул программам связь, подождите минуту.' }
+    }
+    return [bool]$ok
+}
+function Get-SwitchText([string]$label, $names) {      # что закроется при переключении
+    $open = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($never -notcontains $_.Name) -and (Test-Match $_.Path $names) }).Count
+    $first = if ($open) { "Закроется только ${label}, сохраните работу. У остальных программ" } else { 'Ничего не закроется. У программ из списка' }
+    return "$first связь пропадёт на 5-10 секунд."
+}
+function Get-SwitchDone { if (Test-Off) { 'VPN Soft сейчас выключен.' } elseif ($script:closedAll) { 'Можно открывать программы.' } else { 'Остальные программы снова на связи.' } }
+function Restart-PfCore($names) {      # $names - что держать закрытым, пока ProxiFyre не ведёт программы
+    # Без работающего ProxiFyre программы пошли бы мимо VPN. Поэтому они закрываются ДО остановки ProxiFyre и закрываются снова
+    # каждые доли секунды, пока ProxiFyre не запустит маршрутизатор (строка в его журнале).
     if (-not (Get-Service $PfSvc -ErrorAction SilentlyContinue)) { Bad 'служба ProxiFyre не установлена'; return $false }
-    $names = Get-RuleNames
     $k = @(Close-Listed $names)
-    if ($k.Count) { Info "закрыты программы из списка: $(($k | Sort-Object -Unique) -join ', ')" }
+    if ($k.Count) { Info "закрыто: $(($k | Sort-Object -Unique) -join ', ')" }
     $svcPid = (Get-CimInstance Win32_Service -Filter "Name='$PfSvc'").ProcessId
     Get-Process ProxiFyre -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $svcPid } | Stop-Process -Force
     & sc.exe config $PfSvc start= auto | Out-Null
@@ -621,8 +661,8 @@ function Restart-PfCore {
     [void](Close-Listed $names)
     $st = (Get-Service $PfSvc).Status
     if ($st -eq 'Running' -and $up) { Ok 'служба ProxiFyre работает, автозапуск включён'; return $true }
-    if ($st -eq 'Running') { Bad 'ProxiFyre запущен, но маршрутизатор не стартовал за 30 с - Страж держит программы из списка закрытыми. Пришлите скриншот.' }
-    else { Bad "служба ProxiFyre не запустилась ($st) - Страж держит программы из списка закрытыми" }
+    if ($st -eq 'Running') { Bad 'ProxiFyre запущен, но маршрутизатор не стартовал за 30 с - программы из списка без связи. Пришлите скриншот.' }
+    else { Bad "служба ProxiFyre не запустилась ($st) - программы из списка без связи" }
     [void](Test-RootAcl)
     return $false
 }
@@ -631,7 +671,7 @@ function Restart-PfCore {
 # Порядок: запрет Windows на файлы программ старого и нового списка -> Страж остановлен, его разрешения нет -> программы закрыты.
 # С этого места и до нового Стража открытая программа остаётся без связи, а меню на каждом этапе закрывает её снова.
 # Запрет ставится до закрытия, потому что новой программы в старом правиле нет: иначе она вышла бы через Happ.
-function Close-Listed($names) { Stop-Matched $names $null $true }      # $true: обычные окна браузеров не закрываются
+function Close-Listed($names) { if (@($names).Count) { Stop-Matched $names $null $true } }      # $true: обычные окна браузеров не закрываются
 function Get-UpdateNames($apps) {      # программы из нынешнего правила и из нового списка
     try { $old = @(Get-RuleNames) } catch { $old = @(Expand-AppRules $DefaultApps) }      # правило могло быть испорчено
     return @(@($old) + @(Expand-AppRules $apps) | Where-Object { $_ -and $_.Length -ge 4 } | Sort-Object -Unique)
@@ -835,22 +875,26 @@ function Update-Browsers {      # приводит браузеры к спис�
         }
         $wrote = @($plan | Where-Object { $_[1] -ne 'foreign' -and $_[2] -ne 'foreign' }).Count
         Write-YtFile $mem.on $created $(if ($wrote) { $voice })
+        $told = $changed -and (Send-PolicyChange)
         if ($changed -and $done.Count) {
             $what = (@($apps | ForEach-Object { Get-Label $_ }) + $(if ($mem.on) { 'YouTube' })) -join ', '
-            Ok "Сайты в браузере ($($done -join ', ')) идут через VPN: $what. Перезагрузка не нужна, открытые страницы обновите."
+            Ok "Сайты в браузере ($($done -join ', ')) идут через VPN: $what. $(if ($told) { 'Открытые страницы обновите.' } else { 'Браузер узнает об этом в течение 15 минут или когда вы его перезапустите.' })"
         }
         if ($foreign.Count) { Info "Сайты: в $($foreign -join ', ') уже стоит чужая настройка прокси. Её не трогаю, сайты там идут как раньше." }
         if ($noVoice.Count) { Info "Голос на сайтах: в $($noVoice -join ', ') уже стоит чужая настройка WebRTC. Её не трогаю, голос там может идти мимо VPN." }
         return [bool]$done.Count
     } catch { Bad "Сайты: настройка браузера не записана. $(Get-ErrText $_)"; return $false }
 }
+function Send-PolicyChange {      # $true - браузеры уже знают. Сами они перечитывают настройку раз в 15 минут, а по событию «политика Windows обновлена» - сразу
+    try { Import-Wfp; return [VkWfp]::RefreshPolicy(4000) } catch { Write-Journal "      обновление политики: $(Get-ErrText $_)"; return $false }
+}
 function Remove-Browsers {      # убирает только своё; выбор YouTube остаётся в памяти
     try {
-        $mem = Read-YtFile
+        $mem = Read-YtFile; $changed = $false
         foreach ($key in $YtKeys.Values) {      # только своя запись, даже если рядом появилась чужая
             $k = Get-Item -LiteralPath "$PolicyRoot\$key" -ErrorAction SilentlyContinue
             if (!$k) { continue }
-            if (Test-YtOwn $k.GetValue('ProxySettings')) { Remove-ItemProperty -LiteralPath "$PolicyRoot\$key" -Name 'ProxySettings' -ErrorAction Stop }
+            if (Test-YtOwn $k.GetValue('ProxySettings')) { Remove-ItemProperty -LiteralPath "$PolicyRoot\$key" -Name 'ProxySettings' -ErrorAction Stop; $changed = $true }
             $v = $k.GetValue('WebRtcIPHandlingUrl')
             if ($null -ne $v -and $mem.rtc -ccontains [string]$v) { Remove-ItemProperty -LiteralPath "$PolicyRoot\$key" -Name 'WebRtcIPHandlingUrl' -ErrorAction Stop }
         }
@@ -859,6 +903,7 @@ function Remove-Browsers {      # убирает только своё; выбо
             if ($k -and !$k.ValueCount -and !$k.SubKeyCount) { $k.Close(); Remove-Item -LiteralPath "$PolicyRoot\$rel" -ErrorAction Stop }
         }
         if (Test-Path -LiteralPath $YtFile) { Write-YtFile $mem.on @() @() }
+        if ($changed -and !(Send-PolicyChange)) { Info 'Браузер узнает об этом в течение 15 минут или когда вы его перезапустите.' }
         return $true
     } catch { Bad "Сайты: настройка браузера не убралась. $(Get-ErrText $_)"; return $false }
 }
@@ -934,50 +979,76 @@ function Install-Web {      # клиент для остальных прогр�
         return $true
     } catch { Bad "Сайты в других программах: $(Get-ErrText $_)"; return $false }
 }
-function Set-WebNames($domains) {      # правила имён Windows. Сначала новые, потом убираются прежние: перерыва нет
-    $want = @(Get-WebNames $domains)
-    $old = @(Get-WebRules)
-    $have = @($old | ForEach-Object { $_.Namespace })
-    if ($have.Count -eq $want.Count -and !@($want | Where-Object { $_ -notin $have }).Count) { return }
-    for ($i = 0; $i -lt $want.Count; $i += 50) {      # больше 50 имён в одном правиле Windows не берёт
-        Add-DnsClientNrptRule -Namespace @($want[$i..([Math]::Min($i + 49, $want.Count - 1))]) -NameServers $WebDns -Comment $WebNote -ErrorAction Stop | Out-Null
+function Set-WebBusy([bool]$on) { try { if (!$on) { [IO.File]::Delete($WebBusy) } elseif (Test-Path -LiteralPath $GuardDir) { [IO.File]::WriteAllText($WebBusy, '') } } catch {} }
+function Test-WebPort([int]$tries = 4) {      # отвечает ли клиент сайтов на вопрос об имени, без участия Windows
+    for ($i = 1; $i -le $tries; $i++) {
+        $u = New-Object Net.Sockets.UdpClient
+        try {
+            $u.Client.ReceiveTimeout = 2000
+            $u.Connect($WebDns, 53)
+            [void]$u.Send($webAsk, $webAsk.Length)
+            $from = New-Object Net.IPEndPoint ([Net.IPAddress]::Any), 0
+            if ($u.Receive([ref]$from).Length -ge 12) { return $true }
+        } catch {} finally { $u.Close() }
+        Start-Sleep -Milliseconds 300
     }
-    foreach ($r in $old) { Remove-DnsClientNrptRule -Name $r.Name -Force -ErrorAction Stop }
-    Clear-DnsClientCache -ErrorAction SilentlyContinue
+    return $false
+}
+function Write-WebReason {      # в журнал: почему клиент сайтов молчит
+    try {
+        $p = @(Get-Process $WebId -ErrorAction SilentlyContinue).Count
+        $u = @(Get-NetUDPEndpoint -LocalPort 53 -ErrorAction SilentlyContinue | ForEach-Object { "$($_.LocalAddress) $((Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName)" }) -join '; '
+        Write-Journal "      клиент сайтов не ответил на порту 53: процессов $p, порт 443 $(if (Test-WebListener) { 'открыт' } else { 'закрыт' }), порт 53: $(if ($u) { $u } else { 'никто' }), карта VPN: $(if (Test-Tunnel) { 'есть' } else { 'нет' })"
+    } catch { Write-Journal "      клиент сайтов не ответил на порту 53: $(Get-ErrText $_)" }
 }
 function Update-Web {      # приводит остальные программы к списку сайтов; $true - сайты в них идут через выход
     try {
         $list = @(Get-WebDomains)
         if (!$list.Count) { [void](Remove-Web); return $false }
         if (Test-WebPolicy) { [void](Remove-Web); Info 'Сайты: на компьютере есть правила имён от организации, поэтому сайты идут через VPN только в браузерах.'; return $false }
+        Set-WebBusy $true
+        $names = @(Get-WebNames $list)
         if ((!(Test-Path -LiteralPath $WebCfg) -or !(Test-WebListener)) -and !(Install-Web)) { [void](Remove-Web); return $false }
-        Set-WebNames $list
+        [IO.File]::WriteAllLines($WebList, [string[]]$names, (New-Object Text.UTF8Encoding $false))
+        if (!(Test-WebPort)) {      # правила имён сейчас только помешали бы: эти сайты не открылись бы нигде, кроме браузеров
+            Write-WebReason
+            [void](Set-WebRules @() $WebDns $WebNote)
+            if (Test-Tunnel) { Info "Сайты: включён другой VPN на весь компьютер (Happ с виртуальной картой), поэтому вне Chrome, Edge и Яндекс Браузера они идут через него. Выключите его - пойдут через $ExitName сами." }
+            else { Info "Сайты: вне Chrome, Edge и Яндекс Браузера они пока идут как весь компьютер, клиент сайтов не ответил. Страж проверяет его каждые 5 секунд." }
+            return $false
+        }
+        [void](Set-WebRules $names $WebDns $WebNote)
         if (!(Test-WebAnswer $list[0])) { throw 'Windows не приняла правила имён' }
         return $true
     } catch {
         Bad "Сайты в других программах идут как раньше: $(Get-ErrText $_)"
         [void](Remove-Web)
         return $false
-    }
+    } finally { Set-WebBusy $false }
 }
 function Remove-Web {      # сначала правила имён: без клиента эти сайты не открылись бы нигде
     try {
-        $old = @(try { Get-WebRules } catch {})
-        foreach ($r in $old) { Remove-DnsClientNrptRule -Name $r.Name -Force -ErrorAction Stop }
-        if ($old.Count) { Clear-DnsClientCache -ErrorAction SilentlyContinue }
-        Remove-Item -LiteralPath $WebCfg -Force -ErrorAction SilentlyContinue
+        Set-WebBusy $true
+        [void](Set-WebRules @() $WebDns $WebNote)
+        Remove-Item -LiteralPath $WebCfg, $WebList -Force -ErrorAction SilentlyContinue
         Stop-Web
         Start-Sleep -Milliseconds 300
         Remove-Item -LiteralPath $WebExe -Force -ErrorAction SilentlyContinue
+        [void](Set-WebRules @() $WebDns $WebNote)      # Страж мог в эту секунду дописывать правило
         return $true
     } catch { Bad "Сайты: правила имён Windows не убрались. $(Get-ErrText $_)"; return $false }
+    finally { Set-WebBusy $false }
 }
-function Get-WebState {      # on, off (сайтов нет), browser (правила организации), old (надо поставить заново)
+function Get-WebState {      # on, off (сайтов нет), browser (правила организации), wait (клиент не отвечает, Страж вернёт правила сам), old (надо поставить заново)
     try {
         $want = @(Get-WebNames (Get-WebDomains))
         if (!$want.Count) { return 'off' }
         if (Test-WebPolicy) { return 'browser' }
         $have = @(Get-WebRules | ForEach-Object { $_.Namespace })
+        if (!$have.Count -and (Test-Path -LiteralPath $WebCfg) -and (Test-Path -LiteralPath $WebList)) {
+            $file = @([IO.File]::ReadAllLines($WebList))
+            if (!@($want | Where-Object { $_ -notin $file }).Count) { return 'wait' }
+        }
         if (@($want | Where-Object { $_ -notin $have }).Count -or !(Test-Path -LiteralPath $WebCfg)) { return 'old' }
         return 'on'
     } catch { return 'old' }
@@ -1494,8 +1565,9 @@ function Test-LeaveOpen($p, [bool]$keepBrowsers) {
     return ([string]$p.ExecutablePath -match '(?i)\\(Google\\Chrome|Microsoft\\Edge|Yandex\\YandexBrowser|BraveSoftware|Mozilla Firefox|Opera[^\\]*|Vivaldi)\\' -and
             $c -and $c -notmatch '(?i)--headless|--remote-debugging|--user-data-dir')
 }
-function Stop-Matched($names, $startedBefore, [bool]$keepBrowsers = $false) {
-    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+# Ids of the processes under $names and of everything they started. $all = Win32_Process list. $leave = $null: every child counts,
+# otherwise the ones Test-LeaveOpen names are left out ($leave = $keepBrowsers).
+function Find-Matched($all, $names, $startedBefore, $leave) {
     $byId = @{}
     foreach ($p in $all) { $byId[[int]$p.ProcessId] = $p }
     $hit = New-Object 'System.Collections.Generic.HashSet[int]'
@@ -1511,10 +1583,17 @@ function Stop-Matched($names, $startedBefore, [bool]$keepBrowsers = $false) {
             $pp = [int]$p.ParentProcessId
             if ($hit.Contains($pp) -and -not $hit.Contains([int]$p.ProcessId)) {
                 $par = $byId[$pp]
-                if ($par -and $p.CreationDate -ge $par.CreationDate -and -not (Test-LeaveOpen $p $keepBrowsers)) { [void]$hit.Add([int]$p.ProcessId) }
+                if ($par -and $p.CreationDate -ge $par.CreationDate -and ($null -eq $leave -or -not (Test-LeaveOpen $p $leave))) { [void]$hit.Add([int]$p.ProcessId) }
             }
         }
     } while ($hit.Count -gt $before)
+    return ,$hit
+}
+function Stop-Matched($names, $startedBefore, [bool]$keepBrowsers = $false) {
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $byId = @{}
+    foreach ($p in $all) { $byId[[int]$p.ProcessId] = $p }
+    $hit = Find-Matched $all $names $startedBefore $keepBrowsers
     $own = $byId[[int]$PID]
     [void]$hit.Remove([int]$PID)
     for ($i = 0; $own -and $i -lt 30; $i++) {
@@ -1549,7 +1628,35 @@ function Get-PhysicalGateway {    # default route with a real next hop (a TUN li
     }
     return $best
 }
+# a TUN adapter (Happ) takes the traffic of the whole computer: a very wide route with no next hop
+function Test-Tunnel {
+    foreach ($r in @(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+        if ("$($r.NextHop)" -ne '0.0.0.0' -or "$($r.DestinationPrefix)" -notmatch '^(\d+)\.\d+\.\d+\.\d+/([0-8])$') { continue }
+        if ([int]$Matches[1] -in 10, 127 -or [int]$Matches[1] -ge 224) { continue }
+        $if = Get-NetIPInterface -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+        if (-not $if -or "$($if.ConnectionState)" -eq 'Connected') { return $true }
+    }
+    return $false
+}
 function Get-ErrText($e) { if ($e.Exception.InnerException) { $e.Exception.InnerException.Message } else { $e.Exception.Message } }
+# ---- listed sites in any program: Windows asks their names at $webDns (NRPT rules). $webAsk = one plain question for that port.
+$webAsk = [byte[]](@(7,7,1,0,0,1,0,0,0,0,0,0,7) + [Text.Encoding]::ASCII.GetBytes('vpnsoft') + @(5) + [Text.Encoding]::ASCII.GetBytes('check') + @(0,0,1,0,1))
+# Makes the name rules of Windows equal to $want (empty = no rules). New ones first, then the old ones go: no gap. Outputs $true if
+# anything changed. Self-contained: the guard runs it in a background runspace. $busy: the menu is at work, stop.
+function Set-WebRules {
+    param($want, [string]$dns, [string]$note, [string]$busy)
+    $want = @($want | Where-Object { $_ })
+    $old = @(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object { $_.Comment -eq $note })
+    $have = @($old | ForEach-Object { $_.Namespace })
+    if ($have.Count -eq $want.Count -and -not @($want | Where-Object { $_ -notin $have }).Count) { return }
+    for ($i = 0; $i -lt $want.Count; $i += 50) {      # Windows takes at most 50 names in one rule
+        if ($busy -and [IO.File]::Exists($busy)) { return }
+        Add-DnsClientNrptRule -Namespace @($want[$i..([Math]::Min($i + 49, $want.Count - 1))]) -NameServers $dns -Comment $note -ErrorAction Stop | Out-Null
+    }
+    foreach ($r in $old) { Remove-DnsClientNrptRule -Name $r.Name -Force -ErrorAction Stop }
+    Clear-DnsClientCache -ErrorAction SilentlyContinue
+    return $true
+}
 # ---- Windows block (WFP): ids and helpers shared by the menu and the guard (class VkWfp, see $WfpCode)
 $wfpProv = [guid]'8f6a2d41-3c7b-4e19-b0d2-6a5e4c1f9a30'
 $wfpSub  = [guid]'8f6a2d41-3c7b-4e19-b0d2-6a5e4c1f9a31'
@@ -1698,6 +1805,7 @@ $GuardCode = @'
 # substring of the exe path, case-insensitive) with everything they started. The guard kills them:
 #  - while ProxiFyreService is not running or its SOCKS router has not started yet (checked every 0.5 s);
 #  - if they were started before the router of the current ProxiFyre process started (old connections may bypass it);
+#  - except when the menu switches one program (guard.keep): then they stay open, but blocked, until ProxiFyre is back;
 #  - and restarts ProxiFyre if it reports that child-process tracking stopped (children would bypass the proxy).
 # If the exit IP through the client is not __EXITIP__ twice in a row, it stops and disables the client task.
 # Windows block (WFP): every exe of the listed programs gets a persistent block (everything but loopback) - it works from
@@ -1717,6 +1825,9 @@ $directPort = __DIRECTPORT__
 $webCfg  = '__WEBCFG__'
 $webTask = '__WEBTASK__'
 $webDns  = '__WEBDNS__'
+$webNote = '__WEBNOTE__'
+$webList = '__WEBLIST__'
+$webBusy = '__WEBBUSY__'
 $fallback = @()
 
 function Write-Log([string]$t) {
@@ -1905,17 +2016,59 @@ function Update-Direct($gw) {
 }
 # ---- listed sites in any program: Windows asks their names at $webDns, the client there also carries the sites themselves.
 # Every 5 s the guard asks it a name, without waiting in the loop. No answer in 2 s twice in a row - the client hangs or is
-# gone: restart only this client (then not more often than every 20 s, 40 s ... 2 minutes).
+# gone: restart only this client (then not more often than every 20 s, 40 s ... 2 minutes). Still silent, or a TUN adapter is on
+# (Happ closes port 53 for everyone else, then a living client is left alone) - the name rules of Windows are taken away, or these sites would open nowhere; they
+# come back with the first answer. The wanted rules are in $webList. While the menu works on the sites, the guard does nothing.
 $script:webUdp = $null
 $script:webAt = [datetime]::MinValue
 $script:webDown = 0
 $script:webTries = 0
+$script:webBad = 0
 $script:webNext = [datetime]::MinValue
-$webAsk = [byte[]](@(7,7,1,0,0,1,0,0,0,0,0,0,7) + [Text.Encoding]::ASCII.GetBytes('vpnsoft') + @(5) + [Text.Encoding]::ASCII.GetBytes('check') + @(0,0,1,0,1))
+$script:webSet = ''        # what the rules are now: '' = not known, 'off' = none, otherwise the time of $webList
+$script:webPs = $null
+$script:webAr = $null
+$script:webWant = ''
+$script:webRetry = [datetime]::MinValue
+$script:webTun = $false
+function Test-WebBusy { $age = ([datetime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($webBusy)).TotalSeconds; return ($age -gt -5 -and $age -lt 120) }
+function Set-WebState([bool]$on) {      # the slow part runs in the background
+    if ($script:webPs -or (Get-Date) -lt $script:webRetry) { return }
+    $names = @()
+    $want = 'off'
+    if ($on) {
+        try { $names = @([IO.File]::ReadAllLines($webList) | Where-Object { $_ }); $want = [string][IO.File]::GetLastWriteTimeUtc($webList).Ticks } catch {}
+        if (-not $names.Count) { return }
+    }
+    if ($want -eq $script:webSet) { return }
+    $script:webWant = $want
+    try {
+        $script:webPs = [powershell]::Create()
+        [void]$script:webPs.AddScript(${function:Set-WebRules}.ToString()).AddArgument($names).AddArgument($webDns).AddArgument($webNote).AddArgument($webBusy)
+        $script:webAr = $script:webPs.BeginInvoke()
+    } catch {
+        Write-Log "sites: name rules: $(Get-ErrText $_)"
+        if ($script:webPs) { $script:webPs.Dispose() }
+        $script:webPs = $null; $script:webAr = $null; $script:webRetry = (Get-Date).AddSeconds(60)
+    }
+}
+function Complete-WebState {
+    if (-not $script:webPs -or -not $script:webAr.IsCompleted) { return }
+    try {
+        $r = @($script:webPs.EndInvoke($script:webAr))
+        $script:webSet = $script:webWant
+        if ($r -contains $true) {
+            if ($script:webSet -eq 'off') { Write-Log "sites: name rules of Windows removed ($(if ($script:webTun) { 'another VPN with its own adapter is on' } else { 'the client is silent' })): outside the browsers the listed sites go like the whole computer" }
+            else { Write-Log 'sites: name rules of Windows are set, the listed sites go through the exit in every program' }
+        }
+    } catch { $script:webSet = ''; $script:webRetry = (Get-Date).AddSeconds(60); Write-Log "sites: name rules failed: $(Get-ErrText $_)" }
+    $script:webPs.Dispose(); $script:webPs = $null; $script:webAr = $null
+}
 function Update-Web {
-    if (-not [IO.File]::Exists($webCfg)) {
+    Complete-WebState
+    if (-not [IO.File]::Exists($webCfg) -or (Test-WebBusy)) {
         if ($script:webUdp) { $script:webUdp.Close(); $script:webUdp = $null }
-        $script:webDown = 0; return
+        $script:webDown = 0; $script:webBad = 0; $script:webSet = ''; return
     }
     $now = Get-Date
     if ($script:webUdp) {
@@ -1923,10 +2076,20 @@ function Update-Web {
         try { $ok = $script:webUdp.Available -ge 12 } catch {}
         if (-not $ok -and ($now - $script:webAt).TotalSeconds -lt 2) { return }
         $script:webUdp.Close(); $script:webUdp = $null
-        if ($ok) { $script:webDown = 0; if (($now - $script:webNext).TotalSeconds -gt 300) { $script:webTries = 0 }; return }
+        if ($ok) {
+            $script:webDown = 0; $script:webBad = 0
+            if (($now - $script:webNext).TotalSeconds -gt 300) { $script:webTries = 0 }
+            Set-WebState $true
+            return
+        }
         $script:webDown++
-        if ($script:webDown -lt 2 -or $now -lt $script:webNext) { return }
+        if ($script:webDown -lt 2) { return }
         $script:webDown = 0
+        $tunnel = Test-Tunnel
+        $script:webTun = $tunnel
+        if ($tunnel -or $script:webBad) { Set-WebState $false }
+        if ($now -lt $script:webNext -or ($tunnel -and @(Get-Process vpnsoft-sites -ErrorAction SilentlyContinue).Count)) { return }
+        $script:webBad++
         $script:webTries++
         $script:webNext = $now.AddSeconds([Math]::Min(20 * $script:webTries, 120))
         try {
@@ -2129,6 +2292,74 @@ function Update-Prefetch($names) {
     }
 }
 
+# ---- the menu switches one program: ProxiFyre reads its list only when it starts, so it restarts, but the other programs stay open.
+# The menu leaves guard.keep. The guard holds what the listed programs started (node, git: a block of the exe that lives as long as
+# the guard), takes the permit away and answers with guard.held - the menu waits for that. When ProxiFyre routes again and the menu has removed the file,
+# the guard drops their old connections (the new ProxiFyre does not know them and would let them past the exit) and gives the permit back.
+$keep = Join-Path (Split-Path $log -Parent) 'guard.keep'
+$heldFile = Join-Path (Split-Path $log -Parent) 'guard.held'      # the answer for the menu: everything is held
+$script:keepOn = $false
+$script:keepAt = [datetime]::MinValue
+$script:held = @{}
+$script:safeAt = $null      # programs started since then were routed or blocked all the time
+function Test-Keep {
+    if (-not $script:safeAt -or -not $script:wfpOn) { return $false }
+    $age = ([datetime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($keep)).TotalSeconds
+    return ($age -gt -5 -and $age -lt 120)
+}
+function Set-Hold {      # block every exe that the listed programs started and that has no block of its own
+    $names = Get-Names
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $ids = Find-Matched $all $names $null $null
+    foreach ($p in $all) {
+        $path = [string]$p.ExecutablePath
+        if (-not $ids.Contains([int]$p.ProcessId) -or -not $path -or $script:held.ContainsKey($path) -or (Test-Match $path $names)) { continue }
+        if ($never -contains [IO.Path]::GetFileNameWithoutExtension($path)) { continue }
+        try {
+            foreach ($l in (Get-WfpLayers)) {
+                $k = [VkWfp]::KeyFor('hold', $path, $l)
+                [void][VkWfp]::DeleteFilter($script:wfpD, $k)
+                [void][VkWfp]::AddFilter($script:wfpD, $k, "VPN Soft hold (guard)|$path", $l, $wfpSub, $wfpProv, $false, $true, 15, $path)
+            }
+            $script:held[$path] = 1
+        } catch {
+            Write-Log "cannot hold $path, closed: $(Get-ErrText $_)"
+            Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+function Clear-Hold {
+    foreach ($path in @($script:held.Keys)) {
+        foreach ($l in (Get-WfpLayers)) { try { [void][VkWfp]::DeleteFilter($script:wfpD, [VkWfp]::KeyFor('hold', $path, $l)) } catch {} }
+    }
+    $script:held = @{}
+    $script:keepOn = $false
+    try { [IO.File]::Delete($heldFile) } catch {}
+}
+function Start-Keep {
+    if (-not $script:keepOn) { $script:keepOn = $true; $script:keepAt = Get-Date; Write-Log 'the menu switches a program: the other programs stay open, without internet for a few seconds' }
+    Set-Hold
+    Set-Permit $false 'the list is being changed'
+    if (-not $script:permitOn) { try { [IO.File]::WriteAllText($heldFile, "$PID") } catch {} }
+}
+function Stop-Keep {      # ProxiFyre routes the new list
+    $n = 0
+    try {
+        $ids = Find-Matched @(Get-CimInstance Win32_Process -ErrorAction Stop) (Get-Names) $null $null
+        $n = [VkWfp]::DropTcp([int[]]@($ids))
+    } catch { Write-Log "old connections: $(Get-ErrText $_)"; Stop-All $readyAt 'old connections cannot be dropped' }
+    $h = $script:held.Count
+    Clear-Hold
+    if ($n -lt 0) { Write-Log "$(-$n) old connections were not dropped by Windows, their servers will close them" }
+    Write-Log "the list is changed: programs stayed open, old connections dropped: $([Math]::Max($n, 0)), programs held for that time: $h"
+}
+function Stop-Unrouted([string]$why) {      # ProxiFyre does not route now: close the programs or, while the menu switches one, hold them
+    if ($script:keepOn -and ((Get-Date) - $script:keepAt).TotalSeconds -lt 120) { Set-Hold; return }
+    Stop-All $null $why
+    if ($script:keepOn) { Clear-Hold }
+    $script:safeAt = $null
+}
+
 Write-Log 'guard started'
 Open-Wfp
 $pfProc = $null
@@ -2151,7 +2382,7 @@ while ($true) {
     if (-not $s -or $s.Status -ne 'Running') {
         $svcPid = 0; $svcStart = $null; $readyAt = $null; $pfProc = $null
         Set-Permit $false 'ProxiFyre not running'
-        Stop-All $null 'ProxiFyre not running'
+        Stop-Unrouted 'ProxiFyre not running'
         if ($wantStart -and $s -and $s.Status -eq 'Stopped') {
             $wantStart = $false
             & sc.exe start $svcName | Out-Null
@@ -2177,21 +2408,23 @@ while ($true) {
             Write-Log 'no ProxiFyre log lines for this start (log rotated?) - assuming the router started 5 s after the service'
         } else {
             Set-Permit $false 'ProxiFyre router not started yet'
-            Stop-All $null 'ProxiFyre router not started yet'
+            Stop-Unrouted 'ProxiFyre router not started yet'
             if (-not $warned -and ((Get-Date) - $svcStart).TotalSeconds -gt 30) {
                 $warned = $true
-                Write-Log 'ProxiFyre router did not start in 30 s - programs are kept closed'
+                Write-Log 'ProxiFyre router did not start in 30 s - programs have no internet'
             }
             Start-Sleep -Milliseconds 500
             continue
         }
-        Stop-All $readyAt 'started before ProxiFyre'
+        if (-not $script:keepOn) { Stop-All $readyAt 'started before ProxiFyre'; $script:safeAt = $readyAt }
         $script:downAt = $null
     }
     if ($script:upTries -and ((Get-Date) - $readyAt).TotalSeconds -gt 300) { $script:upTries = 0 }     # 5 minutes of work: start over
     if ($script:lastNoKids -and $script:lastNoKids -ge $readyAt.AddSeconds(-1)) {
         Set-Permit $false 'ProxiFyre stopped tracking child processes'
         Stop-All $null 'ProxiFyre stopped tracking child processes'
+        Clear-Hold
+        $script:safeAt = $null
         if (((Get-Date) - $restartAt).TotalSeconds -ge 60) {
             Write-Log 'restarting ProxiFyre (child-process tracking stopped)'
             $restartAt = Get-Date
@@ -2202,13 +2435,18 @@ while ($true) {
         Start-Sleep -Milliseconds 500
         continue
     }
-    if ([IO.File]::Exists($off)) { Set-Permit $false 'switched off in the menu' } else { Set-Permit $true '' }
-    if ($tick % 4 -eq 0) {
+    $changing = Test-Keep
+    if ($changing) { Start-Keep }
+    else {
+        if ($script:keepOn) { Stop-Keep }
+        if ([IO.File]::Exists($off)) { Set-Permit $false 'switched off in the menu' } else { Set-Permit $true '' }
+    }
+    if ($tick % 4 -eq 0 -and -not $changing) {
         $names = Get-Names
         $procs = @(Get-Procs)
         $early = @($procs | Where-Object {
-            $_.Path -and $_.StartTime -and $_.StartTime -lt $readyAt -and (Test-Match $_.Path $names) })
-        if ($early.Count) { Stop-All $readyAt 'started before ProxiFyre' }
+            $_.Path -and $_.StartTime -and $_.StartTime -lt $script:safeAt -and (Test-Match $_.Path $names) })
+        if ($early.Count) { Stop-All $script:safeAt 'started before ProxiFyre' }
         Test-Wfp
         Update-Blocks $names $procs
     }
@@ -2217,11 +2455,11 @@ while ($true) {
     $died = $false
     if ($pfProc) { try { $died = $pfProc.WaitForExit(500) } catch { $pfProc = $null; Start-Sleep -Milliseconds 500 } }
     else { Start-Sleep -Milliseconds 500 }
-    if ($died) { Set-Permit $false 'ProxiFyre process exited'; Stop-All $null 'ProxiFyre process exited'; $svcPid = 0; $pfProc = $null }
+    if ($died) { Set-Permit $false 'ProxiFyre process exited'; Stop-Unrouted 'ProxiFyre process exited'; $svcPid = 0; $pfProc = $null }
 }
 '@
 function Get-GuardText {   # текст guard.ps1 этой версии: его пишет установка и с ним меню сравнивает установленного Стража
-    "# build $Num`n" + $MatchCode + "`n`$wfpCs = @'`n" + $WfpCode + "`n'@`n" + $GuardCode.Replace('__CFG__', (Get-PfConfigPath)).Replace('__EXITIP__', $ExitIp).Replace('__SGTASK__', $SgcTask).Replace('__SGCFG__', "$SgcData\config.json").Replace('__PORT__', "$Port").Replace('__DIRECTCFG__', $DirectCfg).Replace('__DIRECTTASK__', $DirectTask).Replace('__DIRECTPORT__', "$DirectPort").Replace('__WEBCFG__', $WebCfg).Replace('__WEBTASK__', $WebTask).Replace('__WEBDNS__', $WebDns)
+    "# build $Num`n" + $MatchCode + "`n`$wfpCs = @'`n" + $WfpCode + "`n'@`n" + $GuardCode.Replace('__CFG__', (Get-PfConfigPath)).Replace('__EXITIP__', $ExitIp).Replace('__SGTASK__', $SgcTask).Replace('__SGCFG__', "$SgcData\config.json").Replace('__PORT__', "$Port").Replace('__DIRECTCFG__', $DirectCfg).Replace('__DIRECTTASK__', $DirectTask).Replace('__DIRECTPORT__', "$DirectPort").Replace('__WEBCFG__', $WebCfg).Replace('__WEBTASK__', $WebTask).Replace('__WEBDNS__', $WebDns).Replace('__WEBNOTE__', $WebNote).Replace('__WEBLIST__', $WebList).Replace('__WEBBUSY__', $WebBusy)
 }
 function Install-Guard {
     if (Get-ScheduledTask -TaskName $GuardTask -ErrorAction SilentlyContinue) {
@@ -2556,6 +2794,7 @@ function Get-StatusRow([string]$what, $s) {
         }
         'web' {
             if ($s.Web -eq 'browser') { return @('Сайты вне браузера', 'Gray', 'КАК ВСЕ', 'на компьютере есть правила имён от организации') }
+            if ($s.Web -eq 'wait') { return @('Сайты вне браузера', 'Gray', 'КАК ВСЕ', "$(if (Test-Tunnel) { 'включён другой VPN на весь компьютер' } else { 'клиент сайтов не отвечает' }), Страж вернёт их на $ExitName сам") }
             if ($s.Web -ne 'on') { return @('Сайты вне браузера', 'Yellow', 'КАК ВСЕ', 'правила имён не записаны или устарели') }
             if (!$s.WebClient) { return @('Сайты вне браузера', 'Red', 'НЕТ СВЯЗИ', 'не работает клиент сайтов, Страж его перезапускает') }
             return @('Сайты вне браузера', 'Green', 'ВКЛЮЧЕНЫ', "в любой программе идут через $ExitName")
@@ -2710,7 +2949,7 @@ function Invoke-AddSite {      # «3 Добавить, 1»: по одному, �
 function Invoke-AddMenu {
     Show-Page 'Добавить' @()
     Show-Item '1' 'Сайт' 'по адресу, сразу, ничего не закроется'
-    Show-Item '2' 'Программу' 'программы из списка закроются'
+    Show-Item '2' 'Программу' 'закроется только она'
     Write-Host '  Enter  назад' -ForegroundColor DarkGray
     switch (Read-Choice { $false }) {
         '1' { Invoke-AddSite }
@@ -2775,11 +3014,11 @@ function Invoke-AddApp([string[]]$preset) {      # $preset - включить п
     $what = $names -join ', '
     $site = Test-SiteOnly $names
     if (!$site) {
-        Info 'Программы из списка закроются: сохраните в них работу.'
+        Info (Get-SwitchText $what (Expand-AppRules $names))
         if (-not (Ask-Yes "  Включить ${what}?")) { return }
     }
     foreach ($n in $names) { [void]$extra.Add($n) }
-    if (Set-Apps $extra $names) { Ok "Включено: $what.$(if (!$site) { ' Можно открывать программы.' })" }
+    if (Set-Apps $extra $names) { Ok "Включено: $what.$(if (!$site) { ' ' + (Get-SwitchDone) })" }
 }
 function Invoke-RemoveApp([string[]]$members) {
     $extra = Get-SelectedApps
@@ -2793,23 +3032,24 @@ function Invoke-RemoveApp([string[]]$members) {
     }
     Title "Выключить: $label"
     Info "$label пойдёт в интернет как весь компьютер, не через $ExitName."
-    Info 'Программы из списка закроются: сохраните в них работу.'
-    if (-not (Ask-Yes "  Выключить ${label}?")) { return }
     $remaining = @($extra | Where-Object { $_ -notin $members })
-    Write-PfConfig $remaining (Get-BlockPaths (Expand-AppRules $remaining))
+    $stay = @(Expand-AppRules $remaining)
+    $close = @(Expand-AppRules $members | Where-Object { $_ -notin $stay })
+    Info (Get-SwitchText $label $close)
+    if (-not (Ask-Yes "  Выключить ${label}?")) { return }
+    $started = Switch-Pf $close $remaining (Get-BlockPaths $stay)
     Save-OfferedApps $members
-    $started = Restart-Pf
     [void](Update-Sites)
-    if ($started) { Ok "Выключено: $label. Можно открывать программы." }
+    if ($started) { Ok "Выключено: $label. $(Get-SwitchDone)" }
 }
 
 function Set-DirectApp([bool]$on) {
     if ($on) { Info 'WorkDesk и всё, что он запускает, пойдёт в интернет напрямую: сайты увидят настоящий адрес компьютера.' }
     else { Info 'WorkDesk пойдёт в интернет как весь компьютер: через Happ, если он включён.' }
-    if (-not (Ask-Yes '  Продолжить? Программы из списка закроются')) { return }
+    Info 'Ничего не закроется. У WorkDesk и программ из списка связь пропадёт на 5-10 секунд.'
+    if (-not (Ask-Yes '  Продолжить?')) { return }
     if ($on -and !(Install-Direct)) { return }
-    Write-DirectRule $(if ($on) { 'on' } else { 'off' })
-    $started = Restart-Pf
+    $started = Switch-Pf @() $null @() $(if ($on) { 'on' } else { 'off' })
     if (!$on) { Remove-Direct }
     if (!$started) { return }
     if (!$on) { Ok 'прямой выход WorkDesk выключен' }
@@ -3059,7 +3299,7 @@ function Invoke-RollbackBuild([int]$n) {
     try {
         [IO.File]::WriteAllText($BackMark, "$n")
         Remove-Item -LiteralPath $OffFile -Force -ErrorAction SilentlyContinue      # прежние сборки про выключение не знают
-        if ($n -lt 14 -and !(Remove-Web)) { throw 'правила имён Windows не убрались' }      # про них она не знает
+        if ($n -lt 15 -and !(Remove-Web)) { throw 'правила имён Windows не убрались' }      # сборка 14 запишет их заново сама, а прежние про них не знают
         if ($n -le 5) {      # сайтов, запрета веса 15 и нынешних папок в правиле она не понимает
             if (!(Remove-Sites)) { throw 'настройки браузеров не убрались' }
             Reset-WfpWeight
@@ -3374,6 +3614,50 @@ public static class VkWfp {
     public static void DeleteProvider(IntPtr h, Guid key) {
         uint r = FwpmProviderDeleteByKey0(h, ref key);
         if (r != E_PROVIDER_NOT_FOUND) Check(r, "FwpmProviderDeleteByKey0");
+    }
+    // Chrome, Edge and Yandex read their policy again when Windows says the computer policy was applied
+    [DllImport("userenv.dll", SetLastError = true)] static extern bool RefreshPolicyEx(bool machine, uint options);
+    [DllImport("userenv.dll", SetLastError = true)] static extern bool RegisterGPNotification(IntPtr ev, bool machine);
+    [DllImport("userenv.dll", SetLastError = true)] static extern bool UnregisterGPNotification(IntPtr ev);
+    public static bool RefreshPolicy(int waitMs) {      // true: Windows did say it (the same event the browsers wait for)
+        using (System.Threading.AutoResetEvent ev = new System.Threading.AutoResetEvent(false)) {
+            IntPtr h = ev.SafeWaitHandle.DangerousGetHandle();
+            bool listen = RegisterGPNotification(h, true);
+            try { return RefreshPolicyEx(true, 1) && listen && ev.WaitOne(waitMs); }      // 1 = RP_FORCE: without it Windows stays silent
+            finally { if (listen) UnregisterGPNotification(h); }
+        }
+    }
+
+    // Drops the open TCP connections (IPv4, not loopback) of these processes: they see a closed connection and connect again.
+    // Returns how many were dropped, or minus the number of those that stayed.
+    [DllImport("iphlpapi.dll")] static extern uint GetExtendedTcpTable(IntPtr table, ref int size, bool order, int family, int cls, uint reserved);
+    [DllImport("iphlpapi.dll")] static extern uint SetTcpEntry(IntPtr row);
+    public static int DropTcp(int[] pids) {
+        Dictionary<int, bool> want = new Dictionary<int, bool>();
+        foreach (int p in pids) want[p] = true;
+        int done = 0, left = 0;
+        for (int pass = 0; pass < 3; pass++) {
+            left = 0;
+            IntPtr buf = IntPtr.Zero;
+            try {
+                int size = 65536; uint r = 122;
+                for (int i = 0; i < 6 && r == 122; i++) {      // ERROR_INSUFFICIENT_BUFFER: the table grew
+                    if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+                    size += 16384; buf = Marshal.AllocHGlobal(size);
+                    r = GetExtendedTcpTable(buf, ref size, false, 2, 4, 0);      // AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS
+                }
+                Check(r, "GetExtendedTcpTable");
+                int count = Marshal.ReadInt32(buf, 0);
+                for (int i = 0; i < count; i++) {
+                    IntPtr row = IntPtr.Add(buf, 4 + 24 * i);      // state, local address and port, remote address and port, process id
+                    if (!want.ContainsKey(Marshal.ReadInt32(row, 20)) || (Marshal.ReadInt32(row, 12) & 255) == 127 || Marshal.ReadInt32(row, 0) == 11) continue;
+                    Marshal.WriteInt32(row, 0, 12);                // MIB_TCP_STATE_DELETE_TCB
+                    if (SetTcpEntry(row) == 0) done++; else left++;
+                }
+            } finally { if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf); }
+            if (left == 0) break;
+        }
+        return left == 0 ? done : -left;
     }
     static Guid ReadGuid(IntPtr p, int off) { byte[] b = new byte[16]; Marshal.Copy(IntPtr.Add(p, off), b, 0, 16); return new Guid(b); }
     // all filters of one sublayer as "key|name"
@@ -3910,7 +4194,7 @@ function Invoke-AppsMenu {      # остаётся на экране, пока �
         Write-Host ''
         Show-Item '0' $(if ($stopped) { 'Включить всё' } else { 'Выключить всё' }) $(if (!$stopped) { 'программы и сайты из списка останутся без интернета, но не закроются' })
         Write-Host ''
-        Write-Host '  Когда переключаете программу, программы из списка закроются. Сайты переключаются сразу.' -ForegroundColor DarkGray
+        Write-Host '  Закроется только программа, которую переключаете. У остальных связь пропадёт на 5-10 секунд.' -ForegroundColor DarkGray
         $a = (Read-Host '  Номер, чтобы включить или выключить (просто Enter - назад)').Trim()
         if (!$a) { return }
         $index = 0
@@ -4142,7 +4426,7 @@ function Sync-List {      # установка: новое в списке ст�
     if (!$Repo -or !$UpdateKey) { return }
     try { $l = Get-List $Repo $UpdateKey $Port; if ($l -and $l.List -gt $ListNum -and $l.Need -le $Num) { Save-List $l } } catch { Info "Новый список программ не взят: $(Get-ErrText $_)" }
 }
-function Get-ListNews($l) {      # что в списке нового для этого компьютера: имена и закроются ли программы. $null - ничего
+function Get-ListNews($l) {      # что в списке нового для этого компьютера: имена и перезапустится ли ProxiFyre. $null - ничего
     if (!$l -or $l.List -le $ListNum -or $l.Need -gt $Num) { return $null }
     $sel = @(try { Get-SelectedApps | ForEach-Object { $_ } } catch {})
     $new = @($l.Apps | Where-Object { $_.Name -notin $DefaultApps })
@@ -4196,7 +4480,7 @@ function Get-MenuLines($s, [int]$installed, [int]$remote, $news) {      # стр
     $busy = !$installed -or $new -or $news      # место 1 занято
     if (!$installed) { & $item 1 'Установить' 'понадобится ваша ссылка доступа, 2-4 минуты' }
     elseif ($new) { & $item 1 'Обновить' 'закроет программы из списка, 3-5 минут' }
-    elseif ($news) { & $item 1 $(if ($news.Names.Count) { 'Добавить новое' } else { 'Обновить список' }) $(if ($news.Close) { 'закроет программы из списка, меньше минуты' } else { 'сразу, ничего не закроется' }) }
+    elseif ($news) { & $item 1 $(if ($news.Names.Count) { 'Добавить новое' } else { 'Обновить список' }) $(if ($news.Close) { 'у программ из списка связь пропадёт на 5-10 секунд' } else { 'сразу, ничего не закроется' }) }
     else { & $item 1 'Установка и удаление' 'поставить заново, вернуть прежнюю сборку, удалить' }
     if ($installed) {
         & $item 2 'Программы и сайты' 'посмотреть список, включить или выключить'
